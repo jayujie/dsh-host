@@ -271,6 +271,22 @@ export function foldHostContextBreakdown(state, event) {
     if (current.turnToolTokens === 0 && current.turnMessageTokens === 0) return current
     return { ...current, turnToolTokens: 0, turnMessageTokens: 0 }
   }
+  if (isHostRecord(event.type, 'handoff') && event.ignorable === true && data?.phase === 'delivered') {
+    const handoffTokens = count(data?.stats?.estimatedTokens) ? data.stats.estimatedTokens : 0
+    return {
+      ...current,
+      activeToolTokens: 0,
+      activeMessageTokens: handoffTokens,
+      turnToolTokens: 0,
+      turnMessageTokens: handoffTokens,
+      lastCompactionId: typeof data?.handoffId === 'string' ? `handoff:${data.handoffId}` : current.lastCompactionId,
+      lastCompactionSummaryTokens: handoffTokens,
+      lastCompactionSeq: Math.max(current.lastCompactionSeq ?? 0, eventSeq),
+      lastCompactionAfterTokens: 0,
+      lastContextUsed: 0,
+      systemBaselineTokens: 0,
+    }
+  }
   if (isHostRecord(event.type, 'compaction') && event.ignorable === true) {
     if (data?.phase === 'failed') return current
     const cid = typeof data?.compactionId === 'string' ? data.compactionId : ''

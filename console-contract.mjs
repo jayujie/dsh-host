@@ -1,7 +1,7 @@
 export const CONSOLE_REMOTE_PACKAGE = 'dsh-host/console'
 const actions = {
   overview: [], connections: ['refresh'], accounts: ['refresh'],
-  sessions: ['harnessId', 'query', 'cursor', 'offset'],
+  sessions: ['harnessId', 'query', 'cursor', 'offset', 'refresh'],
   import: ['harnessId', 'kind', 'id', 'acknowledgeIdle'],
   usage: ['range', 'harness'], prices: [], priceDefault: ['model'],
   priceSave: ['key', 'previousKey', 'price'], claudePath: ['path'],

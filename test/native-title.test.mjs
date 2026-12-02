@@ -444,3 +444,78 @@ test('agent/inbox/spliced triggers title immediately while a turn is running and
     await driver.dispose()
   }
 })
+
+test('V4 messageSeqs guard: never cites non-user/message seqs or fires before first human user/message is committed', async () => {
+  const titleCalls = [], listeners = new Map()
+  const events = [
+    { seq: 0, type: 'permission/preset', data: {} },
+    { seq: 1, type: 'agent/inbox/spliced', data: { inserted: [{ source: { kind: 'user', rpcId: 'rpc-first' }, content: [{ type: 'text', text: '首轮问题' }] }] } },
+  ]
+  const session = {
+    id: 'local-v4-seq-guard',
+    header: { cwd: 'D:/work' },
+    snapshotEvents: () => events,
+    append(type, data) {
+      const ev = { seq: events.length, type, data }
+      events.push(ev)
+      return ev
+    },
+  }
+  const agent = { id: session.id, session, model: { current: () => ({ provider: 'dswh', model: 'deepseek-v4.1-flash' }) } }
+  const ctx = {
+    agentPresets: { presetForSession: () => 'dsh-host-antigravity' },
+    agentLoop: { register: () => () => {} },
+    agents: { get: id => id === session.id ? agent : undefined },
+    sessionPersistence: { async flush() {} },
+    logger: { warn() {} },
+    effect: () => () => {},
+    on(event, fn) {
+      const list = listeners.get(event) ?? []
+      list.push(fn)
+      listeners.set(event, list)
+      return () => {}
+    },
+    get(key) {
+      if (key === 'sessionTitle') return { get: () => undefined }
+      if (key === 'llm') return {}
+      return undefined
+    },
+    loader: {
+      async import(name) {
+        if (name === '@deepseek-ai/dsh-session-title-llm') return {
+          async executeSessionTitleLlm(_c, _cfg, _req, _p, opts) {
+            titleCalls.push(opts)
+            return { finish: { kind: 'stop' }, blocks: [{ type: 'text', text: '合法标题' }], model: { provider: 'dswh', model: 'deepseek-v4.1-flash' } }
+          },
+        }
+        if (name === '@deepseek-ai/dsh-session-title') return { normalizeSessionTitle: text => text.trim() }
+        throw new Error(name)
+      },
+    },
+  }
+  const policy = { enabled: true, provider: 'dswh', model: 'deepseek-v4.1-flash', maxInputBytes: 16000, maxOutputTokens: 2048, timeoutMs: 30000, nativeClaude: { enabled: false } }
+  const driver = new NativeSessionDriver(ctx, {}, { connect: async () => { throw new Error('unused') }, titlePolicy: policy })
+  driver.install()
+  try {
+    // 1) First-turn agent/inbox/spliced before any user/message exists must NOT fire or fabricate seq [0]/[1]
+    for (const fn of listeners.get('session/event') ?? []) fn(session, events[1])
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(titleCalls.length, 0)
+
+    // 2) Direct completeExternalTitle with fabricated seq on session without any user/message must return false
+    const earlyOk = await completeExternalTitle(ctx, agent, [{ seq: 1, text: '首轮问题' }], new AbortController().signal, policy, { refresh: true })
+    assert.equal(earlyOk, false)
+    assert.equal(titleCalls.length, 0)
+
+    // 3) Once a real human user/message is committed at seq=2, fabricated extra seq=99 is stripped and only [2] is cited
+    events.push({ seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '首轮问题' }] } })
+    const ok = await completeExternalTitle(ctx, agent, [{ seq: 2, text: '首轮问题' }, { seq: 1, text: '伪造消息' }, { seq: 99, text: '越界消息' }], new AbortController().signal, policy, { refresh: true })
+    assert.equal(ok, true)
+    assert.equal(titleCalls.length, 1)
+    assert.deepEqual(titleCalls[0].messageSeqs, [2])
+    const titleEvent = events.find(e => e.type === 'session/title')
+    assert.deepEqual(titleEvent?.data?.messageSeqs, [2])
+  } finally {
+    await driver.dispose()
+  }
+})

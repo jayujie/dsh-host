@@ -100,7 +100,7 @@ export function NativeLiveStatusBar({ sessionId, hostDirectory, running, owner }
   const stalled = !status.paused && silentMs >= STALL_WARN_MS
   const phaseText = formatLiveDuration(phaseMs)
   const silentText = stalled ? formatSilentMinutes(silentMs) : ''
-  const phaseLabel = status.label || '后台运行中…'
+  const phaseLabel = (status.label || '后台运行中').replace(/(?:\u2026|\.{3})+$/u, '')
   const tone = stalled
     ? 'stalled'
     : status.phase === 'retrying'

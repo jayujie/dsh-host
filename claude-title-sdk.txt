@@ -26,7 +26,7 @@ async function dshGenerateNativeTitle(environment, input) {
     maxTurns: 1, maxBudgetUsd: input.maxCostUsd,
     pathToClaudeCodeExecutable: executable,
     spawnClaudeCodeProcess: options => spawn2(options.command, options.args, { cwd: options.cwd, env: codexhostUaEnvironment(options.command, options.env), signal: options.signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }),
-    env: withNodeRuntimeOnPath({ ...scoped.environment, CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT, CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP }),
+    env: withNodeRuntimeOnPath({ ...scoped.environment, CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT }),
     abortController: input.controller,
   }});
   const timer = setTimeout(() => input.controller.abort(), input.timeoutMs);

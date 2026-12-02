@@ -1,5 +1,6 @@
 import { hostRecord, isHostRecord } from './host-identity.mjs'
 import { normalizeFileUriMarkdownLinks } from './file-uri-links.mjs'
+import { latestPendingHandoff } from './native-agent-handoff.mjs'
 
 /** Thread-level, display-only reception. Never resumes a Thread or submits/replays input. */
 export const NATIVE_MESSAGE = hostRecord('native-message')
@@ -33,6 +34,8 @@ export function replyMapping(agent, owner) {
     || (state.sessionId !== undefined && state.sessionId !== agent.id)
     || (agent.session.header?.parentSession !== undefined && state.sessionId !== agent.id)
     || !['ready', 'submitted'].includes(state.phase)) return undefined
+  const pendingHandoff = latestPendingHandoff(agent.session, owner)
+  if (pendingHandoff && state.handoffId !== pendingHandoff.handoffId) return undefined
   return state
 }
 

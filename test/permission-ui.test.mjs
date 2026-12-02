@@ -112,3 +112,57 @@ test('locked conversations cannot change permissions through a stale selection c
   await f.menu().props.onSelect('acceptEdits'); await f.menu().props.onSelect('bypassPermissions')
   assert.equal(f.calls.length, 0); assert.equal(f.risk(), null)
 })
+
+test('HostPermission stays enabled with a stable permissionStore snapshot during effort and model updates', async () => {
+  const icons = { PermissionIconReadOnlyRegular: function DshReadOnly() {}, PermissionIconWorkspaceWriteRegular: function DshWorkspaceWrite() {}, PermissionIconFullAccessRegular: function DshFullAccess() {}, IconChevronDownOutlineRegular: function DshChevron() {} }
+  const catalog = { agentId: 'claude-code', status: 'ready', selection: { modelId: 'm1', thinkingOptionId: 'high', permissionModeId: 'plan' }, permissionModes: claudeModes, models: [{ id: 'm1', label: 'M1', thinkingOptions: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] }, { id: 'm2', label: 'M2' }] }
+  let finishConfigure, finishAgent
+  const remote = {
+    configure: () => new Promise(resolve => { finishConfigure = resolve }),
+    selectAgent: () => new Promise(resolve => { finishAgent = resolve }),
+    catalog: async () => ({ ok: true, value: catalog }),
+  }
+  const stored = []
+  let cursor = 0
+  const bindings = {
+    ...icons, hostPermissionOptions, hostPermissionPresentation,
+    h: (tag, props, ...children) => ({ tag, props, children }), Menu: function Menu() {}, RiskConfirmation: function RiskConfirmation() {},
+    useState(initial) { const slot = cursor++; if (!(slot in stored)) stored[slot] = initial; return [stored[slot], next => { stored[slot] = typeof next === 'function' ? next(stored[slot]) : next }] },
+    useEffect() {},
+    useSyncExternalStore: (sub, get) => get(),
+  }
+  const api = vm.runInNewContext(source + '\n;({CatalogDirectory,HostPermission,zh})', bindings)
+  const directory = new api.CatalogDirectory(remote, 'one')
+  directory.set({ status: 'ready', catalog, error: '' })
+  const disabledNow = () => { cursor = 0; return api.HostPermission({ hostDirectory: directory, locked: false, hostT: key => api.zh[key] ?? key }).children[0].props.disabled }
+  const initialPerm = directory.permissionStore.getSnapshot()
+
+  assert.equal(disabledNow(), false)
+
+  const effortWrite = directory.configure({ thinkingOptionId: 'low' })
+  assert.equal(disabledNow(), false)
+  assert.equal(directory.permissionStore.getSnapshot(), initialPerm)
+  finishConfigure({ ok: true, value: { ...catalog, selection: { ...catalog.selection, thinkingOptionId: 'low' } } })
+  await effortWrite
+  assert.equal(directory.permissionStore.getSnapshot(), initialPerm)
+
+  const modelWrite = directory.configure({ modelId: 'm2' })
+  assert.equal(disabledNow(), false)
+  assert.equal(directory.permissionStore.getSnapshot(), initialPerm)
+  finishConfigure({ ok: true, value: { ...catalog, selection: { ...catalog.selection, modelId: 'm2' } } })
+  await modelWrite
+  assert.equal(directory.permissionStore.getSnapshot(), initialPerm)
+
+  const permWrite = directory.configure({ permissionModeId: 'acceptEdits' })
+  assert.equal(disabledNow(), true)
+  finishConfigure({ ok: true, value: { ...catalog, selection: { ...catalog.selection, permissionModeId: 'acceptEdits' } } })
+  await permWrite
+  assert.equal(disabledNow(), false)
+
+  const agentWrite = directory.selectAgent('codex')
+  assert.equal(disabledNow(), true)
+  finishAgent({ ok: true, value: 'dsh-host-codex' })
+  await agentWrite
+  assert.equal(disabledNow(), false)
+  directory.dispose()
+})

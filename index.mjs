@@ -36,6 +36,7 @@ try {
       claudeTitleTimeoutMs: z.number().step(1).min(1000).max(60_000).default(30_000).description('Timeout for native Claude title generation (ms).'),
       claudeTitleMaxCostUsd: z.number().min(0.001).max(1).default(0.05).description('Cost cap per native Claude title generation (USD).'),
       nativeInteractionApprovals: z.boolean().default(true).description('Bridge native tool approval and user question prompts into DSH.'),
+      handoffTokenCap: z.number().step(1000).min(2000).max(64000).default(16000).description('Maximum estimated tokens included when recomposing conversation context during mid-session Agent switches.'),
       checkUpdates: z.boolean().default(true).description('Automatically check for newer dsh-host releases when opening the DSH Host console.'),
       updateIndexUrl: z.string().description('Optional custom plugin market index URL used to check for dsh-host updates.'),
       hostNodePath: z.string().description('Optional absolute path to node.exe used for the background Host.'),
@@ -87,7 +88,8 @@ export async function apply(ctx, config = {}) {
   titlePolicy.nativeClaude = { enabled: titlePolicy.enabled && config.nativeClaudeTitles === true, model: nativeTitleModel, maxInputBytes: Math.min(titlePolicy.maxInputBytes, 65536), maxOutputTokens: nativeTitleTokens, timeoutMs: nativeTitleTimeout, maxCostUsd: nativeTitleCost }
   if (config.nativeInteractionApprovals !== undefined && typeof config.nativeInteractionApprovals !== 'boolean') throw new TypeError('nativeInteractionApprovals must be a boolean')
   const lastAgentPath = path.join(hostDataDirectory(config), LAST_AGENT_FILENAME)
-  const driver = await installNativeSessionDriver(ctx, { turnTimeoutMs, cancelTimeoutMs, titlePolicy, nativeInteractionApprovals: config.nativeInteractionApprovals !== false, hostConfig: config, lastAgentPath, observationOf: session => observations.stateOf(session), connect: () => runtime.connect() })
+  const handoffTokenCap = config.handoffTokenCap ?? (process.env.DSH_HOST_HANDOFF_TOKEN_CAP ? Number(process.env.DSH_HOST_HANDOFF_TOKEN_CAP) : 16_000)
+  const driver = await installNativeSessionDriver(ctx, { turnTimeoutMs, cancelTimeoutMs, titlePolicy, nativeInteractionApprovals: config.nativeInteractionApprovals !== false, hostConfig: config, lastAgentPath, handoffTokenCap, observationOf: session => observations.stateOf(session), connect: () => runtime.connect() })
   const collaboration = await installCollaborationBridge(ctx, driver, Object.assign({}, ...await Promise.all(['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session'].map(name => ctx.loader.import(name)))))
   driver.setCollaboration(collaboration.manager)
   runtime.setClaudeEnvironment(collaboration.environment)

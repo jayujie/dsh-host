@@ -68,8 +68,8 @@ test('client artifact mounts native remotes and additive Composer controls witho
     },
   }
   await module.apply(ctx)
-  assert.deepEqual(replyDefinitions.map(d => d.target).sort(), ['chat', 'chat', 'trajectory'])
-  assert.deepEqual(replyDefinitions.map(d => d.kind).sort(), ['dsh-host-native-compaction-chat', 'dsh-host-native-reply-chat', 'dsh-host-native-reply-trajectory'])
+  assert.deepEqual(replyDefinitions.map(d => d.target).sort(), ['chat', 'chat', 'chat', 'trajectory'])
+  assert.deepEqual(replyDefinitions.map(d => d.kind).sort(), ['dsh-host-native-compaction-chat', 'dsh-host-native-handoff-chat', 'dsh-host-native-reply-chat', 'dsh-host-native-reply-trajectory'])
   assert.equal(dockListeners.size, 1, 'Wait for actual native entries, not just the slot declaration')
   dockReady = true
   for (const callback of dockListeners) callback()

@@ -1,4 +1,5 @@
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { nativeRemoteContribution } from './remote-contract.mjs'
 import { AGENT_ICONS } from './icons.mjs'
 import { installConsoleClient, CONSOLE_PANEL_ID, dshConsoleCss } from './console-client.mjs'
@@ -17,11 +18,12 @@ import { installNativeCompactionClient, nativeCompactionCss } from './native-com
 import { installFileUriLinkClient } from './file-uri-links.mjs'
 import { installNativeTurnUsageClient, nativeTurnUsageCss } from './native-turn-usage-client.mjs'
 import { NativeLiveStatusBar, nativeLiveStatusCss } from './native-live-status-client.mjs'
+import { installNativeHandoffClient, nativeHandoffCss } from './native-handoff-client.mjs'
 
 const NS = 'dsh-host'
 const AGENTS = [{ id: 'codex', label: 'Codex' }, { id: 'claude-code', label: 'Claude Code' }, { id: 'antigravity', label: 'Antigravity' }, { id: 'deepseek-harness', label: 'DSH' }]
-const en = { agent: 'Agent', model: 'Model', thinking: 'Thinking', permission: 'Permissions', loading: 'Loading…', retry: 'Retry', error: 'Connection failed', confirmDanger: 'Allow this Agent to bypass permission checks?', locked: 'The Agent is fixed after the first message', off: 'off', auto: 'auto', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'extra high', max: 'max' }
-const zh = { agent: 'Agent', model: '模型', thinking: '思考', permission: '权限', loading: '加载中…', retry: '重试', error: '连接失败', confirmDanger: '允许此 Agent 跳过权限检查？', locked: '首条消息发送后不能更换 Agent', off: '关闭', auto: '自动', minimal: '最小', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' }
+const en = { agent: 'Agent', model: 'Model', thinking: 'Thinking', permission: 'Permissions', loading: 'Loading…', retry: 'Retry', error: 'Connection failed', confirmDanger: 'Allow this Agent to bypass permission checks?', locked: 'The Agent is fixed after the first message', switchAgentHint: 'Switch Agent (recomposes context into a new engine session)', switchWhileRunning: 'Wait for the current turn to finish before switching Agent', switchConfirmTitle: 'Switch Agent and rebuild session?', switchConfirmBody: 'Different Agents do not share native context. Switch from {from} to {to} and start a fresh {to} session with recomposed conversation history?', switchConfirmBodyToDsh: 'Different Agents do not share native context. Switch from {from} to native {to} and adapt prior tool history to continue?', switchConfirmNote: 'Choosing Yes switches to the new Agent and injects recomposed context on your next message; choosing No stays on {from}.', switchConfirmYes: 'Yes, switch & rebuild', switchConfirmYesBusy: 'Switching…', switchConfirmNo: 'No, keep {from}', off: 'off', auto: 'auto', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'extra high', max: 'max' }
+const zh = { agent: 'Agent', model: '模型', thinking: '思考', permission: '权限', loading: '加载中…', retry: '重试', error: '连接失败', confirmDanger: '允许此 Agent 跳过权限检查？', locked: '首条消息发送后不能更换 Agent', switchAgentHint: '可切换 Agent（自动重组上下文并开启新引擎会话）', switchWhileRunning: '当前回合运行中，结束后可切换 Agent', switchConfirmTitle: '切换 Agent 并重建会话？', switchConfirmBody: '不同 Agent 的底层上下文不互通。是否从 {from} 切换到 {to}，并基于当前对话历史重组上下文、开启全新的 {to} 会话？', switchConfirmBodyToDsh: '不同 Agent 的底层上下文不互通。是否从 {from} 切换到原生 {to}，并自动重组和兼容历史工具上下文后继续？', switchConfirmNote: '选「是」将切换到新 Agent 并在发送下一条消息时自动注入重组上下文；选「否」则保持在 {from} 不变。', switchConfirmYes: '是，切换并重建', switchConfirmYesBusy: '正在切换…', switchConfirmNo: '否，保持 {from}', off: '关闭', auto: '自动', minimal: '最小', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' }
 Object.assign(en, { console: 'DSH Host console', refresh: 'Reload', openConsole: 'Open console', notRunning: 'Host is not running' })
 Object.assign(zh, { console: 'DSH Host 控制台', refresh: '重新加载', openConsole: '打开控制台', notRunning: 'Host 未启动' })
 Object.assign(en, { 'read-only': 'Read only', 'workspace-write': 'Workspace write', 'full-access': 'Full access', confirmTitle: 'Enable {mode}?', confirmDescription: 'This mode can run commands and change files without individual permission checks. Use it only for a task you trust.', acknowledge: 'I understand the risks', cancel: 'Cancel', enable: 'Enable', close: 'Close', thinkingDefault: 'Model default' })
@@ -33,12 +35,12 @@ Object.assign(zh, { totalUsage: '会话用量', uncached: '未缓存输入', cac
 
 Object.assign(zh, { recoveryTitle: '核对原生任务的真实结果；不会重发任务', quotaResume: '额度续跑', quotaChipCountdown: '续跑 {time}', quotaChip_waiting: '等待空闲后续跑', quotaChip_sending: '正在续跑…', quotaChip_done: '已续跑', quotaChip_off: '续跑已关', quotaChip_stopped: '续跑已停止', quotaChip_stale: '续跑已过期', quotaChip_unknown: '额度暂停', quotaChip_error: '续跑失败',
   quotaSchedule: '五小时额度预计北京时间 {reset} 重置，{due} 自动发送“继续”。', quotaNoReset: '网关没有给出重置时间，不会自动续跑。', quotaAuto: '额度重置 2 分钟后自动继续',
-  quotaNote: '只在会话空闲时发送一条“继续”，不重放旧请求或工具。需要保持 DSH 页面打开；若网关仍未恢复，会按新的重置时间再排，最多连续 3 次。超过 6 小时未发出则不再自动发送。',
+  quotaNote: '只在会话空闲时发送一条“继续”，不重放旧请求或工具。需要保持 DSH 页面打开；若网关仍未恢复，会按新的重置时间再排，最多连续 3 次。超过 6 小时未发出则不再自动发送。也可直接在右下角切换其他 Agent，自动重组上下文继续任务。',
   quotaNow: '立即继续', quotaSkip: '本次不续跑', quotaExhausted: '已连续 {n} 次因额度失败，停止自动续跑。', quotaSendFailed: '发送失败：', quotaSessionGone: '会话已关闭，无法续跑。',
   quotaResumePrompt: '继续完成之前的任务。（上一轮因五小时额度保护暂停，额度已重置，这是自动续跑。）' })
 Object.assign(en, { recoveryTitle: 'Check the native outcome; nothing is resent', quotaResume: 'Quota resume', quotaChipCountdown: 'Resume {time}', quotaChip_waiting: 'Resume when idle', quotaChip_sending: 'Resuming…', quotaChip_done: 'Resumed', quotaChip_off: 'Resume off', quotaChip_stopped: 'Resume stopped', quotaChip_stale: 'Resume expired', quotaChip_unknown: 'Quota paused', quotaChip_error: 'Resume failed',
   quotaSchedule: 'The five-hour quota should reset at {reset} (Beijing); “continue” is sent at {due}.', quotaNoReset: 'The gateway gave no reset time; no automatic resume.', quotaAuto: 'Continue automatically 2 minutes after reset',
-  quotaNote: 'Sends one “continue” only while the session is idle; old requests and tools are not replayed. Keep DSH open. If the gateway is still limited, it reschedules up to 3 times in a row. Not sent automatically more than 6 hours late.',
+  quotaNote: 'Sends one “continue” only while the session is idle; old requests and tools are not replayed. Keep DSH open. If the gateway is still limited, it reschedules up to 3 times in a row. Not sent automatically more than 6 hours late. You can also switch to another Agent in the composer to continue with recomposed context.',
   quotaNow: 'Continue now', quotaSkip: 'Skip this time', quotaExhausted: 'Failed on quota {n} times in a row; automatic resume stopped.', quotaSendFailed: 'Send failed: ', quotaSessionGone: 'Session closed; cannot resume.',
   quotaResumePrompt: 'Continue the previous task. (The last turn stopped on the five-hour quota guard; the quota has reset and this is an automatic resume.)' })
 
@@ -48,8 +50,8 @@ Object.assign(zh, { apiValue: 'API 价值', publicPrice: '按公开 API 价格�
 Object.assign(zh, { hostTurnAverage: '本轮平均吞吐（含等待和工具耗时）', hostAveragePrefix: '平均 ', hostLocale:'zh-CN', hostCredits:'已记录消耗', priceRefreshing:'统计正在刷新，当前为 Host 已保存的记录', hostUsage:'用量', hostSession:'会话', hostTurn:'本轮', hostCost:'费用估算', hostAverageCache:'平均缓存命中', hostRecentCache:'最近缓存命中（CH）', hostTps:'输出速度（TPS）', hostApiTps:'API 平均速度', hostTtft:'首 token（TTFT）', hostInputOutput:'输入 / 输出', hostCacheReadWrite:'缓存读取 / 写入', hostTotal:'总数' })
 Object.assign(en, { hostTurnAverage: 'Turn average throughput (including wait and tools)', hostAveragePrefix: 'Avg ', hostLocale:'en', hostCredits:'Recorded credits', priceRefreshing:'Refreshing statistics; showing the saved Host record', hostUsage:'Usage', hostSession:'Session', hostTurn:'Latest turn', hostCost:'Cost estimate', hostAverageCache:'Session cache hit', hostRecentCache:'Latest cache hit (CH)', hostTps:'Output speed (TPS)', hostApiTps:'API average speed', hostTtft:'Time to first token (TTFT)', hostInputOutput:'Input / output', hostCacheReadWrite:'Cache read / write', hostTotal:'Total' })
 
-Object.assign(zh, { recoveryOutcome: '原生结果', recovery_completed: '已完成', recovery_failed: '失败', recovery_interrupted: '已中断', recovery: '核对', recoveryCheck: '重新核对', recoveryConfirm: '解锁后续发送', recoveryChecking: '正在核对原生任务…', recoveryAcknowledge: '我已停止原客户端，仅解锁后续发送', recoveryNote: '不重发任务，不补齐断线期间丢失的回复。请先在原客户端核对结果。', 'recovery_no-pending': '没有待确认的操作，无需解锁。', 'recovery_not-sent': '上次操作确定尚未发出，可以重新发送。', 'recovery_local-active': '本地任务仍在执行，暂不能核对恢复。', 'recovery_remote-active': '原生任务仍在执行，请等待结束或在原客户端停止。', 'recovery_identity-missing': '缺少确定的 Thread / Turn 身份，不能安全解锁；请在原客户端核对，勿重复发送。', 'recovery_status-unknown': '上游未提供可确认的终态，仍保持保护。', 'recovery_turn-missing': '最新任务与本地记录不匹配，或历史不完整；不能安全解锁。', 'recovery_history-changed': '核对期间原生会话发生变化，请停止原客户端后重查。', 'recovery_terminal-confirmed': '已确认原生任务结束。确认后可解锁后续发送，但不会重发旧任务。', 'recovery_unlocked': '已解锁后续发送，旧任务没有重发。' })
-Object.assign(en, { recoveryOutcome: 'Native outcome', recovery_completed: 'Completed', recovery_failed: 'Failed', recovery_interrupted: 'Interrupted', recovery: 'Check outcome', recoveryCheck: 'Check again', recoveryConfirm: 'Unlock future messages', recoveryChecking: 'Checking native outcome…', recoveryAcknowledge: 'I stopped the source client; unlock future messages only', recoveryNote: 'Does not replay tasks or restore replies lost during disconnection. Check the original client first.', 'recovery_no-pending': 'No pending operation needs recovery.', 'recovery_not-sent': 'The previous operation was not dispatched. It is safe to send again.', 'recovery_local-active': 'A local task is still running.', 'recovery_remote-active': 'The native task is still running. Wait or stop it in the source client.', 'recovery_identity-missing': 'Thread / Turn identity is missing. Recovery cannot be confirmed; do not resend blindly.', 'recovery_status-unknown': 'No confirmed terminal outcome is available. Protection remains enabled.', 'recovery_turn-missing': 'The latest native task does not match or history is incomplete. Recovery is blocked.', 'recovery_history-changed': 'Native history changed during the check. Stop the source client and check again.', 'recovery_terminal-confirmed': 'The native task has ended. You may unlock future messages without replaying this task.', 'recovery_unlocked': 'Future messages are unlocked. The previous task was not replayed.' })
+Object.assign(zh, { recoveryOutcome: '原生结果', recovery_completed: '已完成', recovery_failed: '失败', recovery_interrupted: '已中断', recovery: '核对', recoveryCheck: '重新核对', recoveryConfirm: '解锁后续发送', recoveryChecking: '正在核对原生任务…', recoveryAcknowledge: '我已停止原客户端，仅解锁后续发送', recoveryNote: '不重发任务，解锁时会尝试同步远端最新状态与回复。请先确认原客户端已停止。', 'recovery_no-pending': '没有待确认的操作，无需解锁。', 'recovery_not-sent': '上次操作确定尚未发出，可以重新发送。', 'recovery_local-active': '本地任务仍在执行，暂不能核对恢复。', 'recovery_remote-active': '原生任务仍在执行，请等待结束或在原客户端停止。', 'recovery_identity-missing': '缺少确定的 Thread 身份，不能安全解锁；请在原客户端核对，勿重复发送。', 'recovery_status-unknown': '上游未提供可确认的终态，仍保持保护。', 'recovery_turn-missing': '最新任务与本地记录不匹配，或历史不完整；不能安全解锁。', 'recovery_history-changed': '核对期间原生会话发生变化，请停止原客户端后重查。', 'recovery_terminal-confirmed': '已确认原生任务结束。确认后可解锁后续发送，但不会重发旧任务。', 'recovery_remote-idle-sync': '已确认远端会话空闲，但最新回合与本地记录不一致（常见于重启或断连）。确认后将同步本地记录到远端并解锁后续发送，不会重发旧任务。', 'recovery_thread-missing': '原引擎会话在上游已不存在或无法恢复。确认后将解锁后续发送，并在下条消息时自动重组上下文开启全新引擎会话，不会重发旧任务。', 'recovery_unlocked': '已同步远端记录并解锁后续发送，旧任务没有重发。', recoveryRestart: '重建引擎会话', recoveryRestartDone: '已安排重建：发送下条消息时将自动重组上下文并开启全新引擎会话。' })
+Object.assign(en, { recoveryOutcome: 'Native outcome', recovery_completed: 'Completed', recovery_failed: 'Failed', recovery_interrupted: 'Interrupted', recovery: 'Check outcome', recoveryCheck: 'Check again', recoveryConfirm: 'Unlock future messages', recoveryChecking: 'Checking native outcome…', recoveryAcknowledge: 'I stopped the source client; unlock future messages only', recoveryNote: 'Does not replay tasks; unlocking syncs local state to the remote thread. Check that the source client is stopped first.', 'recovery_no-pending': 'No pending operation needs recovery.', 'recovery_not-sent': 'The previous operation was not dispatched. It is safe to send again.', 'recovery_local-active': 'A local task is still running.', 'recovery_remote-active': 'The native task is still running. Wait or stop it in the source client.', 'recovery_identity-missing': 'Thread identity is missing. Recovery cannot be confirmed; do not resend blindly.', 'recovery_status-unknown': 'No confirmed terminal outcome is available. Protection remains enabled.', 'recovery_turn-missing': 'The latest native task does not match or history is incomplete. Recovery is blocked.', 'recovery_history-changed': 'Native history changed during the check. Stop the source client and check again.', 'recovery_terminal-confirmed': 'The native task has ended. You may unlock future messages without replaying this task.', 'recovery_remote-idle-sync': 'The native thread is stably idle, though its latest turn differs from the local record (common after a restart or disconnect). Confirming will sync local state to the remote thread and unlock future messages without replaying.', 'recovery_thread-missing': 'The native engine thread no longer exists upstream or cannot be resumed. Confirming will unlock future messages and automatically rebuild a fresh thread with recomposed context on your next message, without replaying old tasks.', 'recovery_unlocked': 'Synced with the remote thread and unlocked future messages. The previous task was not replayed.', recoveryRestart: 'Rebuild session', recoveryRestartDone: 'Rebuild scheduled: your next message will start a fresh engine thread with recomposed context.' })
 
 Object.assign(zh, { delegateTargetHint: '独立任务，不切换当前会话', delegateTitle: '委派给 Agent', delegateIndependent: '发送后由当前 Agent 创建原生可续接子智能体，可选择 Codex / Claude / Antigravity / DSH，不切换当前会话', delegateUnavailable: '暂不可用', delegateNoMatch: '没有匹配的 Agent', delegateDraftChanged: '草稿已变化，请重新输入 # 选择目标', delegateSessionUnavailable: '当前会话不可用，请重新打开会话', delegateRemoveSelfBeforeSwitch: '请先移除指向 DSH 的委派标签', delegateNativeIndependent: '创建原生可续接子智能体，进入子代理树与已开启的共享任务板；Codex 默认工作区内修改，Claude / Antigravity 默认完全权限' })
 Object.assign(en, { delegateTargetHint: 'Independent task; keep this conversation', delegateTitle: 'Delegate to Agent', delegateIndependent: 'Sending asks the current Agent to create a continuable Codex / Claude / Antigravity / DSH subagent, without switching this conversation.', delegateUnavailable: 'Unavailable', delegateNoMatch: 'No matching Agent', delegateDraftChanged: 'Draft changed. Type # again to choose a target.', delegateSessionUnavailable: 'This Session is unavailable. Reopen it first.', delegateRemoveSelfBeforeSwitch: 'Remove references targeting DSH before switching to DSH.', delegateNativeIndependent: 'Create a continuable native subagent in the shared tree and enabled task board. Codex starts in workspace-write; Claude / Antigravity use full access.' })
@@ -65,7 +67,7 @@ export async function apply(ctx) {
   installConsoleClient(ctx, t)
   ctx.effect(() => {
     const style = document.createElement('style')
-    style.textContent = css + nativeContextCss + dshConsoleCss + delegationCss + nativeModelCss + nativeTurnUsageCss + nativeLiveStatusCss + nativeCompactionCss
+    style.textContent = css + nativeContextCss + dshConsoleCss + delegationCss + nativeModelCss + nativeTurnUsageCss + nativeLiveStatusCss + nativeCompactionCss + nativeHandoffCss
     document.head.append(style)
     return () => style.remove()
   })
@@ -186,6 +188,7 @@ export async function apply(ctx) {
   ctx.inject(['uiSession', 'uiConversation', 'remote.session', 'sidebarRight', 'fileDrag'], scope => {
     scope.effect(() => installNativeRepliesClient(scope), 'dsh-host: native reply display')
     scope.effect(() => installNativeCompactionClient(scope), 'dsh-host: native compaction display')
+    scope.effect(() => installNativeHandoffClient(scope), 'dsh-host: native handoff display')
     scope.effect(() => installFileUriLinkClient(scope), 'dsh-host: file URI link opener')
     scope.effect(() => installNativeTurnUsageClient(scope), 'dsh-host: native turn usage display')
     scope.slots.inject('tool.call.toolview', () => scope.effect(() => {
@@ -285,9 +288,55 @@ class CatalogDirectory {
         if (this.modelState !== this.state || this.modelHiddenVersion !== hostHiddenVersion) {
           this.modelState = this.state
           this.modelHiddenVersion = hostHiddenVersion
-          this.modelSnapshot = hostModelSnapshot(this.state, this.t?.('legacyClaudeDefault'))
+          const next = hostModelSnapshot(this.state, this.t?.('legacyClaudeDefault'), this.modelGroupsCache ?? null)
+          this.modelGroupsCache = next.groupsCache
+          this.modelSnapshot = next.snapshot
         }
         return this.modelSnapshot
+      },
+    }
+    this.permissionStore = {
+      subscribe: this.subscribe,
+      getSnapshot: () => {
+        const state = this.state
+        const catalog = state.catalog
+        const disabled = !catalog || catalog.status === 'error' || state.status === 'loading' || state.selectingAgent === true || state.savingPermission === true
+        const key = JSON.stringify([
+          disabled,
+          catalog?.agentId ?? null,
+          catalog?.selection?.permissionModeId ?? null,
+          catalog?.permissionModes ?? null,
+        ])
+        if (this.permissionKey !== key) {
+          this.permissionKey = key
+          this.permissionSnapshot = {
+            disabled,
+            agentId: catalog?.agentId,
+            permissionModeId: catalog?.selection?.permissionModeId,
+            permissionModes: catalog?.permissionModes,
+          }
+        }
+        return this.permissionSnapshot
+      },
+    }
+    this.controlsStore = {
+      subscribe: listener => {
+        const offSelf = this.subscribe(listener)
+        hostHiddenListeners.add(listener)
+        return () => { offSelf(); hostHiddenListeners.delete(listener) }
+      },
+      getSnapshot: () => {
+        const state = this.state
+        const busy = state.status === 'loading' || state.selectingAgent === true
+        const error = state.error || ''
+        const maxEffort = isMaxEffortSnapshot(this.modelStore.getSnapshot())
+        if (!this.controlsSnapshot
+          || this.controlsSnapshot.busy !== busy
+          || this.controlsSnapshot.error !== error
+          || this.controlsSnapshot.maxEffort !== maxEffort) {
+          this.controlsSnapshot = { busy, error, maxEffort }
+        }
+        return this.controlsSnapshot
       },
     }
   }
@@ -328,12 +377,15 @@ class CatalogDirectory {
   async checkRecovery() { return unwrap(await this.remote.recovery(this.sessionId)) }
   async getLiveStatus() { return typeof this.remote?.liveStatus === 'function' ? unwrap(await this.remote.liveStatus(this.sessionId)) : { active: false } }
   async reconcileRecovery(expected) { return unwrap(await this.remote.reconcile(this.sessionId, { expected, acknowledgeStopped: true })) }
+  async restartThread() { return unwrap(await this.remote.restartThread(this.sessionId)) }
+  async checkSubagentRecovery() { return unwrap(await this.remote.subagentRecovery(this.sessionId)) }
+  async reconcileSubagentRecovery(expected) { return unwrap(await this.remote.subagentReconcile(this.sessionId, { expected, acknowledgeStopped: true })) }
   async selectAgent(agentId) {
     this.targetRead = undefined
     this.generation++
     this.set({ ...this.state, status: 'selecting', selectingAgent: true, error: '' })
-    try { unwrap(await this.remote.selectAgent(this.sessionId, agentId)); rememberLastAgent(agentId); await this.load(undefined, { force: true }) }
-    catch (error) { this.set({ ...this.state, status: 'error', selectingAgent: false, error: error.message }) }
+    try { unwrap(await this.remote.selectAgent(this.sessionId, agentId)); rememberLastAgent(agentId); await this.load(undefined, { force: true }); return { ok: true } }
+    catch (error) { this.set({ ...this.state, status: 'error', selectingAgent: false, error: error.message }); return { ok: false, error: error.message } }
   }
   async configure(configuration) {
     const generation = ++this.generation
@@ -378,7 +430,20 @@ class CatalogDirectory {
         this.confirmedCatalog = catalog
         if (generation === this.generation) {
           this.hasOptimisticCatalog = false
-          this.set({ status: 'ready', catalog, error: '', pending: null, selectingAgent: false, savingPermission: false })
+          const alreadySettled = effortOnly
+            && this.state.status === 'ready'
+            && !this.state.error
+            && !this.state.pending
+            && !this.state.selectingAgent
+            && !this.state.savingPermission
+            && this.state.catalog
+            && JSON.stringify(this.state.catalog) === JSON.stringify(catalog)
+          if (alreadySettled) {
+            this.state = { ...this.state, catalog }
+            this.modelState = this.state
+          } else {
+            this.set({ status: 'ready', catalog, error: '', pending: null, selectingAgent: false, savingPermission: false })
+          }
         }
       }
       return { ok: true, value: undefined }
@@ -431,12 +496,16 @@ function NativeStatisticsSeat(props) {
   const preset = props.useProjection('agentPreset')
   const observation = props.useProjection('dshHostObservation')
   const contextActivity = props.useProjection('dshHostContextBreakdown')
-  const external = agentId(preset) !== 'deepseek-harness'
+  const owner = agentId(preset)
+  const external = owner !== 'deepseek-harness'
+  const mismatchedObservation = external && observation?.harnessId && observation.harnessId !== owner
+  const effectiveObservation = mismatchedObservation ? null : observation
   const useProjection = key => {
     const native = props.useProjection(key)
-    return external ? externalProjection(key, native, observation, contextActivity) : native
+    if (!external) return native
+    return externalProjection(key, native, effectiveObservation, contextActivity)
   }
-  const average = external && !(observation?.usage?.outputTokensPerSecond > 0) && observation?.usage?.turnAverageTokensPerSecond > 0
+  const average = external && !mismatchedObservation && !(observation?.usage?.outputTokensPerSecond > 0) && observation?.usage?.turnAverageTokensPerSecond > 0
   const t = average && props.hostT ? (key, params) => key === 'stats.dialog.speed' ? props.hostT('hostTurnAverage') : key === 'message.tokensPerSecond' ? props.hostT('hostAveragePrefix') + props.t(key, params) : props.t(key, params) : props.t
   return h(props.NativeSeat, { ...props, useProjection, t })
 }
@@ -617,25 +686,34 @@ function NativeModelSeat(props) {
 }
 
 // Adapt catalog data and commands; the native model source owns the menu UI.
-function hostModelSnapshot(state, legacyDefaultLabel) {
+function hostModelSnapshot(state, legacyDefaultLabel, groupsCache) {
   const catalog = state.catalog
   const owner = catalog?.agentId
   const selection = catalog?.selection
+  const hasSelectedEffort = selection?.thinkingOptionId !== undefined
   const models = (catalog?.models ?? []).filter(model =>
     (owner !== 'claude-code' || hostModelPresentation(owner, model.id).kind !== 'default' || model.id === selection?.modelId)
     && (!owner || model.id === selection?.modelId || !hostHiddenModels.has(hostHiddenKey(owner, model.id))))
-  return {
-    status: state.status, error: state.error || null, pending: state.pending ?? null, failures: [], routable: null,
-    current: selection?.modelId ? { provider: owner, model: selection.modelId, reasoningEffort: selection.thinkingOptionId } : null,
-    groups: owner ? [{ id: owner, name: AGENTS.find(agent => agent.id === owner)?.label ?? owner,
+  const groupsKey = JSON.stringify([owner ?? null, selection?.modelId ?? null, hasSelectedEffort, legacyDefaultLabel ?? null, hostHiddenVersion, models])
+  let groups
+  if (groupsCache && groupsCache.key === groupsKey) {
+    groups = groupsCache.groups
+  } else {
+    groups = owner ? [{ id: owner, name: AGENTS.find(agent => agent.id === owner)?.label ?? owner,
       models: models.map(model => ({ id: model.id, name: model.resolvedLabel ?? (owner === 'claude-code' && hostModelPresentation(owner, model.id).kind === 'default' ? legacyDefaultLabel ?? model.label : model.label),
         ...(model.thinkingOptions?.length ? { reasoning: {
           efforts: model.thinkingOptions.map(option => ({ id: option.id, name: formatEffortLabel(option.label ?? option.id) })),
-          ...(model.id === selection?.modelId && selection.thinkingOptionId !== undefined ? { defaultEffort: selection.thinkingOptionId } : {}),
+          ...(model.id === selection?.modelId && hasSelectedEffort ? { defaultEffort: model.thinkingOptions[0]?.id } : {}),
         } } : {}),
       })),
-    }] : [],
+    }] : []
   }
+  const snapshot = {
+    status: state.status, error: state.error || null, pending: state.pending ?? null, failures: [], routable: null,
+    current: selection?.modelId ? { provider: owner, model: selection.modelId, reasoningEffort: selection.thinkingOptionId } : null,
+    groups,
+  }
+  return groupsCache === undefined ? snapshot : { snapshot, groupsCache: { key: groupsKey, groups } }
 }
 
 function HostModelSelect({ hostDirectory, nativeModel, nativeTeam, teamProps, disabled }) {
@@ -664,34 +742,133 @@ function NativeAgentControls(props) {
   const { sessionId, hostDirectory, useProjection, useSessions, useInput, inputActions, insertDelegation, focusInput, t, openConsole, nativeTeam } = props
   const preset = useProjection('agentPreset')
   const owner = agentId(preset)
-  const summary = useSessions(state => state.byId[sessionId])
-  const state = useSyncExternalStore(hostDirectory.subscribe, hostDirectory.getSnapshot)
+  const isRunning = useSessions(state => state.byId[sessionId]?.running === true)
+  const isBlank = useSessions(state => state.byId[sessionId]?.blank === true)
+  const isListedChild = useSessions(state => state.byId[sessionId]?.origin === 'subagent')
+  const controlsStore = hostDirectory.controlsStore ?? hostDirectory
+  const controlState = useSyncExternalStore(controlsStore.subscribe, controlsStore.getSnapshot)
   const external = owner !== 'deepseek-harness'
   const addressedChild = props.useSession(snapshot => snapshot.subagent !== null)
-  const child = addressedChild || summary?.origin === 'subagent'
+  const child = addressedChild || isListedChild
   const input = useInput(value => value)
-  const busy = summary?.running === true || state.status === 'loading' || state.selectingAgent === true
-  const wasRunning = useRef(summary?.running === true)
+  const dirBusy = hostDirectory.controlsStore ? controlState.busy : (controlState.status === 'loading' || controlState.selectingAgent === true)
+  const dirError = controlState.error || ''
+  const busy = isRunning || dirBusy
+  const [pendingSwitchTarget, setPendingSwitchTarget] = useState(null)
+  const [switchSubmitting, setSwitchSubmitting] = useState(false)
+  const [switchError, setSwitchError] = useState('')
+  const wasRunning = useRef(isRunning)
   useEffect(() => {
-    const running = summary?.running === true
-    if (!child && running && !wasRunning.current) rememberLastAgent(owner)
-    wasRunning.current = running
-  }, [child, summary?.running, owner])
+    if (!child && isRunning && !wasRunning.current) rememberLastAgent(owner)
+    wasRunning.current = isRunning
+  }, [child, isRunning, owner])
   useEffect(() => { if (external && !child) void hostDirectory.load(preset) }, [hostDirectory, preset, external, child])
+  useEffect(() => { setPendingSwitchTarget(null); setSwitchSubmitting(false); setSwitchError('') }, [sessionId])
+  useEffect(() => { if (isRunning || pendingSwitchTarget === owner) { setPendingSwitchTarget(null); setSwitchError('') } }, [isRunning, owner, pendingSwitchTarget])
   if (child) return h(ChildAgentIdentity, { owner, useProjection, t })
-  const maxEffort = external && isMaxEffortSnapshot(hostDirectory.modelStore.getSnapshot())
+  const maxEffort = external && (hostDirectory.controlsStore ? controlState.maxEffort : isMaxEffortSnapshot(hostDirectory.modelStore.getSnapshot()))
+  const cancelSwitch = () => {
+    if (switchSubmitting) return
+    setPendingSwitchTarget(null)
+    setSwitchError('')
+  }
+  const confirmSwitch = async () => {
+    if (!pendingSwitchTarget || switchSubmitting || busy) return
+    const targetId = pendingSwitchTarget
+    setSwitchSubmitting(true)
+    setSwitchError('')
+    try {
+      const outcome = await hostDirectory.selectAgent(targetId)
+      if (outcome && outcome.ok === false) {
+        setSwitchError(outcome.error || t('error'))
+      } else {
+        setPendingSwitchTarget(null)
+      }
+    } catch (error) {
+      setSwitchError(error?.message ?? String(error))
+    } finally {
+      setSwitchSubmitting(false)
+    }
+  }
   return h('div', { className: 'ch-native-controls', 'data-dsh-host-footer': '', 'data-external': String(external), ...(maxEffort ? { 'data-max-effort': 'true' } : {}) },
     external ? h(HostModelSelect, { hostDirectory, nativeModel: props.nativeModel, nativeTeam, teamProps: props, disabled: false }) : null,
-    h(Picker, { label: t('agent'), caption: '', image: icon(owner), disabled: busy || summary?.blank !== true,
-      title: summary?.blank !== true ? t('locked') : `${t('agent')}: ${AGENTS.find(agent => agent.id === owner)?.label}`,
-      selected: owner, options: AGENTS.map(agent => ({ ...agent, icon: icon(agent.id) })), onSelect: id => hostDirectory.selectAgent(id), iconOnly: true,
+    h(Picker, { label: t('agent'), caption: '', image: icon(owner), disabled: busy,
+      title: isRunning
+        ? t('switchWhileRunning')
+        : !isBlank
+          ? `${t('agent')}: ${AGENTS.find(agent => agent.id === owner)?.label} · ${t('switchAgentHint')}`
+          : `${t('agent')}: ${AGENTS.find(agent => agent.id === owner)?.label}`,
+      selected: owner, options: AGENTS.map(agent => ({ ...agent, icon: icon(agent.id) })),
+      onSelect: id => {
+        if (id === owner || busy) return
+        if (isBlank) { void hostDirectory.selectAgent(id); return }
+        setSwitchError('')
+        setPendingSwitchTarget(id)
+      },
+      iconOnly: true,
     }),
     h(DelegationPicker, { external, hostDirectory, input, inputActions, insertDelegation, focusInput, t }),
-    state.error ? h('span', { className: 'ch-native-error', role: 'status', title: state.error },
-      h('button', { type: 'button', onClick: () => hostDirectory.load(), 'aria-label': `${t('retry')}: ${state.error}` }, '!'),
+    dirError ? h('span', { className: 'ch-native-error', role: 'status', title: dirError },
+      h('button', { type: 'button', onClick: () => hostDirectory.load(), 'aria-label': `${t('retry')}: ${dirError}` }, '!'),
       h('button', { type: 'button', onClick: openConsole }, t('openConsole')),
     ) : null,
+    pendingSwitchTarget ? h(AgentSwitchConfirmDialog, {
+      fromAgent: owner,
+      toAgent: pendingSwitchTarget,
+      submitting: switchSubmitting,
+      error: switchError,
+      onCancel: cancelSwitch,
+      onConfirm: () => { void confirmSwitch() },
+      t,
+    }) : null,
   )
+}
+
+function AgentSwitchConfirmDialog({ fromAgent, toAgent, submitting, error, onCancel, onConfirm, t }) {
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
+    const onKeyDown = event => {
+      if (event?.key !== 'Escape' || submitting) return
+      event.preventDefault?.()
+      event.stopPropagation?.()
+      onCancel()
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [submitting, onCancel])
+  const fromLabel = AGENTS.find(agent => agent.id === fromAgent)?.label ?? fromAgent
+  const toLabel = AGENTS.find(agent => agent.id === toAgent)?.label ?? toAgent
+  const bodyTemplate = toAgent === 'deepseek-harness' ? t('switchConfirmBodyToDsh') : t('switchConfirmBody')
+  const bodyText = bodyTemplate.replaceAll('{from}', fromLabel).replaceAll('{to}', toLabel)
+  const noteText = t('switchConfirmNote').replaceAll('{from}', fromLabel).replaceAll('{to}', toLabel)
+  const cancelText = t('switchConfirmNo').replaceAll('{from}', fromLabel)
+  const modal = h('div', {
+    className: 'ch-switch-backdrop',
+    'data-dsh-host-switch-dialog': 'true',
+    onClick: event => { if (event.target === event.currentTarget && !submitting) onCancel() },
+  }, h('div', {
+    role: 'alertdialog',
+    'aria-modal': true,
+    'aria-label': t('switchConfirmTitle'),
+    className: 'ch-switch-dialog',
+  },
+    h('strong', { className: 'ch-switch-title' }, t('switchConfirmTitle')),
+    h('div', { className: 'ch-switch-route' },
+      h('span', { className: 'ch-switch-agent-pill' }, icon(fromAgent, 16), h('span', null, fromLabel)),
+      h('span', { className: 'ch-switch-arrow', 'aria-hidden': true }, '→'),
+      h('span', { className: 'ch-switch-agent-pill ch-switch-agent-pill-target' }, icon(toAgent, 16), h('span', null, toLabel)),
+    ),
+    h('p', { className: 'ch-switch-body' }, bodyText),
+    h('p', { className: 'ch-switch-note' }, noteText),
+    error ? h('p', { role: 'alert', className: 'ch-recovery-error' }, error) : null,
+    h('div', { className: 'ch-switch-actions' },
+      h('button', { type: 'button', disabled: submitting, onClick: onCancel }, cancelText),
+      h('button', { type: 'button', 'data-primary': '', disabled: submitting, onClick: onConfirm }, submitting ? t('switchConfirmYesBusy') : t('switchConfirmYes')),
+    ),
+  ))
+  return typeof document !== 'undefined' && document.body && typeof createPortal === 'function'
+    ? createPortal(modal, document.body)
+    : modal
 }
 
 // Addressed children expose persisted facts only; ordinary Agent RPCs cannot address them.
@@ -711,35 +888,51 @@ function ChildAgentIdentity({ owner, useProjection, t }) {
     icon(owner), h('span', { className: 'ch-child-engine' }, label), h('span', { className: 'ch-native-caption' }, caption))
 }
 
-function NativeRecoveryControl({ hostDirectory, disabled, t }) {
-  const [open, setOpen] = useState(false), [busy, setBusy] = useState(false), [result, setResult] = useState(null), [error, setError] = useState(''), [acknowledged, setAcknowledged] = useState(false)
+function NativeRecoveryControl({ hostDirectory, disabled, subagent = false, t }) {
+  const [open, setOpen] = useState(false), [busy, setBusy] = useState(false), [result, setResult] = useState(null), [error, setError] = useState(''), [acknowledged, setAcknowledged] = useState(false), [restarted, setRestarted] = useState(false)
   const generation = useRef(0), inFlight = useRef(false)
-  useEffect(() => { setOpen(false); setResult(null); setAcknowledged(false); setBusy(false); setError(''); return () => { generation.current++ } }, [hostDirectory])
-  useEffect(() => { if (disabled) { setOpen(false); setAcknowledged(false); setResult(null); setBusy(false); generation.current++ } }, [disabled])
+  useEffect(() => { setOpen(false); setResult(null); setAcknowledged(false); setRestarted(false); setBusy(false); setError(''); return () => { generation.current++ } }, [hostDirectory])
+  useEffect(() => { if (disabled) { setOpen(false); setAcknowledged(false); setRestarted(false); setResult(null); setBusy(false); generation.current++ } }, [disabled])
   const run = async commit => {
     if (inFlight.current || disabled || (commit && (!acknowledged || result?.status !== 'recoverable'))) return
     inFlight.current = true; const current = ++generation.current
-    setBusy(true); setError(''); setAcknowledged(false)
+    setBusy(true); setError(''); setAcknowledged(false); setRestarted(false)
     try {
-      const next = commit ? await hostDirectory.reconcileRecovery(result.expected) : await hostDirectory.checkRecovery()
+      const next = subagent
+        ? (commit ? await hostDirectory.reconcileSubagentRecovery(result.expected) : await hostDirectory.checkSubagentRecovery())
+        : (commit ? await hostDirectory.reconcileRecovery(result.expected) : await hostDirectory.checkRecovery())
       if (current !== generation.current) return
       setResult(next)
-      if (commit) await hostDirectory.load()
+      if (commit && !subagent) await hostDirectory.load()
     } catch (e) { if (current === generation.current) { setError(e.message); setResult(null) } }
+    finally { inFlight.current = false; if (current === generation.current) setBusy(false) }
+  }
+  const runRestart = async () => {
+    if (inFlight.current || disabled || subagent || result?.status !== 'clear' || typeof hostDirectory.restartThread !== 'function') return
+    inFlight.current = true; const current = ++generation.current
+    setBusy(true); setError('')
+    try {
+      await hostDirectory.restartThread()
+      if (current !== generation.current) return
+      setRestarted(true)
+    } catch (e) { if (current === generation.current) setError(e.message) }
     finally { inFlight.current = false; if (current === generation.current) setBusy(false) }
   }
   return h(Menu, { open, onClose: () => setOpen(false), side: 'top', align: 'start', portal: true, listClassName: 'ch-recovery-menu',
     anchor: h('button', { type: 'button', className: 'ch-left-chip', 'data-kind': 'recovery', disabled, title: t('recoveryTitle'), 'aria-label': t('recovery'), 'aria-haspopup': 'dialog', 'aria-expanded': open,
-      onClick: () => { setOpen(value => !value); if (!open) { setResult(null); void run(false) } } }, h(RecoveryGlyph), t('recovery')),
+      onClick: () => { setOpen(value => !value); if (!open) { setResult(null); setRestarted(false); void run(false) } } }, h(RecoveryGlyph), t('recovery')),
   }, h('div', { role: 'dialog', 'aria-label': t('recovery'), className: 'ch-recovery-content', 'aria-busy': busy },
     h('strong', null, t('recovery')),
-    h('p', { role: 'status', className: 'ch-recovery-status', 'data-state': busy ? 'busy' : result?.status ?? 'idle' }, busy ? t('recoveryChecking') : result ? t('recovery_' + result.reason) : ''),
+    h('p', { role: 'status', className: 'ch-recovery-status', 'data-state': busy ? 'busy' : restarted ? 'done' : result?.status ?? 'idle' }, busy ? t('recoveryChecking') : restarted ? t('recoveryRestartDone') : result ? t('recovery_' + result.reason) : ''),
     result?.outcome ? h('p', null, `${t('recoveryOutcome')}：${t('recovery_' + result.outcome)}`) : null,
     error ? h('p', { role: 'alert', className: 'ch-recovery-error' }, error) : null,
     h('p', { className: 'ch-recovery-note' }, t('recoveryNote')),
     result?.status === 'recoverable' ? h('label', { className: 'ch-recovery-check' }, h('input', { type: 'checkbox', checked: acknowledged, disabled: busy, onChange: e => setAcknowledged(e.target.checked) }), t('recoveryAcknowledge')) : null,
     h('div', { className: 'ch-recovery-actions' }, h('button', { type: 'button', disabled: busy || disabled, onClick: () => run(false) }, t('recoveryCheck')),
-      result?.status === 'recoverable' ? h('button', { type: 'button', 'data-primary': '', disabled: busy || disabled || !acknowledged, onClick: () => run(true) }, t('recoveryConfirm')) : null)))
+      result?.status === 'recoverable' ? h('button', { type: 'button', 'data-primary': '', disabled: busy || disabled || !acknowledged, onClick: () => run(true) }, t('recoveryConfirm')) : null,
+      !subagent && !restarted && result?.status === 'clear' && typeof hostDirectory.restartThread === 'function'
+        ? h('button', { type: 'button', disabled: busy || disabled, onClick: runRestart }, t('recoveryRestart'))
+        : null)))
 }
 
 const RecoveryGlyph = () => h('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' },
@@ -754,11 +947,17 @@ function NativeLeftControls(props) {
   const quota = useProjection(QUOTA_PAUSE_KEY)
   const summary = useSessions(state => state.byId[sessionId])
   const addressedChild = useSession(snapshot => snapshot.subagent !== null)
+  const sessionRunning = useSession(snapshot => snapshot.status === 'running' || snapshot.running === true)
   const pending = useSession(snapshot => snapshot.pendingSubmissions?.length ?? 0)
-  if (owner === 'deepseek-harness' || addressedChild || summary?.origin === 'subagent') return null
-  const running = summary?.running === true
+  if (owner === 'deepseek-harness') return null
+  const child = addressedChild || summary?.origin === 'subagent'
+  const running = summary?.running === true || sessionRunning
+  if (child) {
+    return h('div', { className: 'ch-left-controls', 'data-dsh-host-left': '' },
+      h(NativeRecoveryControl, { hostDirectory, disabled: running, subagent: true, t }))
+  }
   return h('div', { className: 'ch-left-controls', 'data-dsh-host-left': '' },
-    h(NativeRecoveryControl, { hostDirectory, disabled: running, t }),
+    h(NativeRecoveryControl, { hostDirectory, disabled: running, subagent: false, t }),
     owner === 'claude-code' && quota?.paused ? h(QuotaResumeControl, { sessionId, quota, running, pending, resume, t }) : null,
     typeof NativeLiveStatusBar === 'function' ? h(NativeLiveStatusBar, { sessionId, hostDirectory, running, owner }) : null)
 }
@@ -857,14 +1056,19 @@ function PermissionSeat(props) {
 }
 
 function HostPermission({ hostDirectory, locked = false, hostT: t }) {
-  const state = useSyncExternalStore(hostDirectory.subscribe, hostDirectory.getSnapshot)
-  const catalog = state.catalog
-  const nativeSelected = catalog?.permissionModes?.find(mode => mode.id === catalog.selection?.permissionModeId)
-  const selected = nativeSelected ? hostPermissionPresentation(catalog.agentId, nativeSelected) : undefined
-  const choices = hostPermissionOptions(catalog?.agentId, catalog?.permissionModes)
+  const permStore = hostDirectory.permissionStore ?? hostDirectory
+  const snapshot = useSyncExternalStore(permStore.subscribe, permStore.getSnapshot)
+  const agentIdValue = hostDirectory.permissionStore ? snapshot.agentId : snapshot.catalog?.agentId
+  const permissionModes = hostDirectory.permissionStore ? snapshot.permissionModes : snapshot.catalog?.permissionModes
+  const permissionModeId = hostDirectory.permissionStore ? snapshot.permissionModeId : snapshot.catalog?.selection?.permissionModeId
+  const nativeSelected = permissionModes?.find(mode => mode.id === permissionModeId)
+  const selected = nativeSelected ? hostPermissionPresentation(agentIdValue, nativeSelected) : undefined
+  const choices = hostPermissionOptions(agentIdValue, permissionModes)
   const [confirmation, setConfirmation] = useState(null)
   const [acknowledged, setAcknowledged] = useState(false)
-  const disabled = locked === true || !catalog || catalog.status === 'error' || state.status === 'loading' || state.selectingAgent === true || state.savingPermission === true
+  const disabled = locked === true || (hostDirectory.permissionStore
+    ? snapshot.disabled
+    : (!snapshot.catalog || snapshot.catalog.status === 'error' || snapshot.status === 'loading' || snapshot.selectingAgent === true || snapshot.savingPermission === true))
   const permissionLabel = mode => mode.labelKey ? t(mode.labelKey) : mode.label
   const permissionIcon = mode => {
     const glyph = { 'read-only': PermissionIconReadOnlyRegular, 'workspace-write': PermissionIconWorkspaceWriteRegular, 'full-access': PermissionIconFullAccessRegular }[mode.iconKind]
@@ -872,7 +1076,7 @@ function HostPermission({ hostDirectory, locked = false, hostT: t }) {
   }
   const cancel = () => { setConfirmation(null); setAcknowledged(false) }
   useEffect(() => { if (disabled) cancel() }, [disabled])
-  useEffect(cancel, [hostDirectory, catalog?.agentId])
+  useEffect(cancel, [hostDirectory, agentIdValue])
   return h('span', { className: 'ch-permission-seat' }, h(Picker, { label: t('permission'), caption: selected ? permissionLabel(selected) : t('loading'),
     image: selected ? permissionIcon(selected) : null, nativePermission: true,
     disabled, selected: selected?.id,
@@ -1102,5 +1306,21 @@ const css = `
 .ch-left-chip[data-kind=quota][data-state=waiting], .ch-left-chip[data-kind=quota][data-state=sending] { color:#2f7d5b; background:#2f7d5b14; }
 .ch-left-chip[data-kind=quota][data-state=error], .ch-left-chip[data-kind=quota][data-state=stopped] { color:var(--dsw-alias-state-danger-primary,#b54738); background:#b5473812; }
 .ch-left-chip[data-kind=quota][data-state=off], .ch-left-chip[data-kind=quota][data-state=done], .ch-left-chip[data-kind=quota][data-state=stale] { color:var(--dsw-alias-label-tertiary,#858585); background:transparent; }
+.ch-switch-backdrop { position:fixed; inset:0; z-index:2147483000; display:flex; align-items:center; justify-content:center; padding:16px; background:rgba(10,16,30,.38); backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px); }
+.ch-switch-dialog { --dw-base:var(--dsw-alias-bg-base,Canvas); --dw-fg:var(--dsw-alias-label-primary,CanvasText); --dw-muted:color-mix(in srgb,var(--dw-fg) 66%,var(--dw-base)); --dw-border:color-mix(in srgb,var(--dw-fg) 12%,transparent); --dw-accent:color-mix(in srgb,#4d6bfe 82%,var(--dw-fg)); --dw-red:color-mix(in srgb,#d64b58 82%,var(--dw-fg)); box-sizing:border-box; width:min(420px,calc(100vw - 32px)); padding:18px 20px 18px; border-radius:16px; color:var(--dw-fg); background:radial-gradient(ellipse at 6% 0%,#6b99ff1c,transparent 55%),radial-gradient(ellipse at 95% 95%,#8bd8f816,transparent 55%),color-mix(in srgb,var(--dw-base) 94%,transparent); backdrop-filter:blur(26px) saturate(1.25); -webkit-backdrop-filter:blur(26px) saturate(1.25); border:1px solid color-mix(in srgb,var(--dw-base) 58%,#a4b7f7); box-shadow:0 20px 64px #0e194238,0 2px 12px #17396b10,inset 0 1px 0 #ffffff33; font-size:13px; line-height:1.6; text-align:left; }
+.ch-switch-title { display:flex; align-items:center; gap:8px; font-size:15px; font-weight:600; color:var(--dw-fg); }
+.ch-switch-title::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--dw-accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--dw-accent) 18%,transparent); flex:none; }
+.ch-switch-route { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:12px 0 10px; }
+.ch-switch-agent-pill { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; border:1px solid var(--dw-border); background:color-mix(in srgb,var(--dw-base) 64%,transparent); font-size:12.5px; font-weight:500; color:var(--dw-fg); }
+.ch-switch-agent-pill-target { border-color:color-mix(in srgb,var(--dw-accent) 38%,transparent); background:color-mix(in srgb,var(--dw-accent) 10%,var(--dw-base)); }
+.ch-switch-arrow { color:var(--dw-muted); font-size:13px; }
+.ch-switch-body { margin:8px 0 6px; color:var(--dw-fg); }
+.ch-switch-note { margin:0 0 10px; color:var(--dw-muted); font-size:12px; line-height:1.55; }
+.ch-switch-actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:14px; }
+.ch-switch-actions button { color:var(--dw-fg); background:color-mix(in srgb,var(--dw-base) 74%,transparent); border:1px solid var(--dw-border); border-radius:9px; padding:7px 14px; font:inherit; font-size:12.5px; font-weight:500; cursor:pointer; transition:background .15s,border-color .15s; }
+.ch-switch-actions button:hover:not(:disabled) { border-color:color-mix(in srgb,var(--dw-accent) 45%,transparent); background:color-mix(in srgb,var(--dw-accent) 8%,var(--dw-base)); }
+.ch-switch-actions button[data-primary] { color:#fff; background:var(--dw-accent); border-color:transparent; }
+.ch-switch-actions button[data-primary]:hover:not(:disabled) { background:color-mix(in srgb,var(--dw-accent) 88%,#000); }
+.ch-switch-actions button:disabled { opacity:.5; cursor:default; }
 @media(max-width:600px) { .ch-native-trigger { max-width:155px; } .ch-native-models { gap:0; } }
 `

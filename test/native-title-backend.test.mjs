@@ -7,7 +7,7 @@ const rpc=await readFile(new URL('../title-rpc-backend.txt',import.meta.url),'ut
 const valid=()=>({description:'会话导入与缓存隔离',model:'claude-haiku-5-5',maxOutputTokens:512,timeoutMs:1000,maxCostUsd:0.05,cwd:'D:/fixture',controller:new AbortController()})
 function titleFixture(result={response:{title:'会话导入'}}){
  let captured,closed=0,calls=[]
- const scope={Buffer,Promise,Set,setTimeout,clearTimeout,resolveClaudeCodeExecutable:()=>'/fixture/claude',dshCollaborationChildEnvironment:env=>({...env,DSH_COLLABORATION_TOKEN:undefined,DSH_WEB_BRIDGE_TOKEN:undefined}),withNodeRuntimeOnPath:env=>env,SESSION_ENTRYPOINT:'codexhost-sdk',CLIENT_APP:'codexhost-claude-code-adapter/0.0.0',k5t:options=>{captured=options;return{async initializationResult(){},async request(input){calls.push(input);return result},close(){closed++}}}}
+ const scope={Buffer,Promise,Set,setTimeout,clearTimeout,resolveClaudeCodeExecutable:()=>'/fixture/claude',dshCollaborationChildEnvironment:env=>({...env,DSH_COLLABORATION_TOKEN:undefined,DSH_WEB_BRIDGE_TOKEN:undefined}),withNodeRuntimeOnPath:env=>env,SESSION_ENTRYPOINT:'sdk-cli',k5t:options=>{captured=options;return{async initializationResult(){},async request(input){calls.push(input);return result},close(){closed++}}}}
  const fn=vm.runInNewContext(sdk.replace(/^export \{.*\};$/m,'')+'\ndshGenerateNativeTitle',scope)
  return{fn,get captured(){return captured},get closed(){return closed},calls}
 }
@@ -15,7 +15,7 @@ test('title child adds its beta and disables only its own caching/output while r
  const f=titleFixture(),environment={ENABLE_PROMPT_CACHING_1H:'1',CLAUDE_CODE_MAX_OUTPUT_TOKENS:'128000',ANTHROPIC_BETAS:'existing-beta',ANTHROPIC_AUTH_TOKEN:'fixture-only',DSH_COLLABORATION_TOKEN:'private-fixture'},before={...environment}
  const result=await f.fn(environment,valid());assert.equal(result.title,'会话导入');assert.equal(result.detached,true);assert.equal(result.cachePolicy,'disabled-client')
  assert.deepEqual(environment,before);const options=f.captured.options
- assert.equal(options.env.DISABLE_PROMPT_CACHING,'1');assert.equal(options.env.ENABLE_PROMPT_CACHING_1H,'0');assert.equal(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'512');assert.equal(options.env.CLAUDE_CODE_MAX_RETRIES,'0');assert.equal(options.env.CLAUDE_CODE_ENTRYPOINT,'codexhost-sdk');assert.equal(options.env.DSH_COLLABORATION_TOKEN,undefined)
+ assert.equal(options.env.DISABLE_PROMPT_CACHING,'1');assert.equal(options.env.ENABLE_PROMPT_CACHING_1H,'0');assert.equal(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'512');assert.equal(options.env.CLAUDE_CODE_MAX_RETRIES,'0');assert.equal(options.env.CLAUDE_CODE_ENTRYPOINT,'sdk-cli');assert.equal(options.env.DSH_COLLABORATION_TOKEN,undefined)
  assert.equal(options.settings.env.DISABLE_PROMPT_CACHING,'1');assert.ok(options.env.ANTHROPIC_BETAS.includes('existing-beta'));assert.ok(options.env.ANTHROPIC_BETAS.includes('claude-code-20250219'));assert.equal(options.persistSession,false);assert.equal(options.resume,undefined);assert.equal(options.forkSession,undefined);assert.equal(options.strictMcpConfig,true);assert.equal(options.tools.length,0)
  assert.equal((await options.canUseTool()).behavior,'deny');assert.equal(f.calls.length,1);assert.equal(f.calls[0].subtype,'generate_session_title');assert.equal(f.calls[0].persist,false);assert.equal(f.closed,1);assert.equal((await f.captured.prompt.next()).done,true)
 })

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { hostDataDirectory, legacyHostDataDirectory } from './backend-paths.mjs'
+import { isHostProvider } from './external-engines.mjs'
 
 const EMPHASIS_WRAPPER = /^(?<marker>\*{1,3})(?<inner>\S(?:.*\S)?)\k<marker>$/u
 
@@ -96,6 +97,18 @@ export function extractUserMessageTexts(items) {
   return { texts, key: ids.length > 0 ? `rpc:${ids.join(',')}` : `txt:${texts.join('\n').slice(0, 256)}`, continueOnly: false }
 }
 
+/** Collect committed human user/message seqs from a live session, or null when snapshotEvents is unavailable (unit-test mocks). */
+function collectCommittedHumanSeqs(session) {
+  if (typeof session?.snapshotEvents !== 'function') return null
+  const seqs = []
+  for (const event of session.snapshotEvents() ?? []) {
+    if (event?.type === 'user/message' && event.data?.source?.kind === 'user' && Number.isSafeInteger(event.seq) && event.seq >= 0) {
+      seqs.push(event.seq)
+    }
+  }
+  return seqs
+}
+
 /** Collect the first human message plus the most recent N human messages (deduplicated, in order). */
 export function collectTitleMessages(session, { recentCount = 20, extraMessages = [] } = {}) {
   const events = session?.snapshotEvents?.() ?? []
@@ -110,10 +123,9 @@ export function collectTitleMessages(session, { recentCount = 20, extraMessages 
     const text = typeof extra?.text === 'string' ? extra.text.trim() : ''
     if (!text || text.startsWith('/') || isContinuePrompt(text)) continue
     if (all.length > 0 && all.at(-1).text === text) continue
-    const fallbackSeq = Number.isSafeInteger(extra.seq) && extra.seq >= 0
-      ? extra.seq
-      : (all.length > 0 ? all.at(-1).seq + 1 : 0)
-    all.push({ seq: fallbackSeq, text })
+    // Uncommitted inbox/extra prompts have no user/message event seq yet; keep them for LLM text context only
+    // and never fabricate a seq (DSH V4 format strictly requires messageSeqs to cite earlier human user/message events).
+    all.push({ text })
   }
   if (all.length <= recentCount + 1) return all
   return [all[0], ...all.slice(-recentCount)]
@@ -181,11 +193,22 @@ export async function completeExternalTitle(ctx, agent, inputMessages, signal, p
   const service = ctx.get('sessionTitle')
   const current = service?.get(agent.session)
   const inherited = !(policy?.provider && policy?.model) ? resolveDshTitleEntryConfig(ctx) : undefined
+  let fallbackRoute
+  if (!(policy?.provider && policy?.model) && !inherited) {
+    try {
+      const candidate = agent.model?.current?.()
+      if (candidate && typeof candidate.provider === 'string' && candidate.provider.trim()
+        && typeof candidate.model === 'string' && candidate.model.trim()
+        && candidate.provider !== 'dsh-host' && !isHostProvider(candidate.provider)) {
+        fallbackRoute = candidate
+      }
+    } catch {}
+  }
   const route = policy?.provider && policy?.model
     ? { provider: policy.provider, model: policy.model }
     : inherited
       ? { provider: inherited.provider, model: inherited.model }
-      : agent.model?.current()
+      : fallbackRoute
   const messages = (Array.isArray(inputMessages) ? inputMessages : inputMessages ? [inputMessages] : [])
     .filter(message => message && typeof message.text === 'string' && message.text.trim())
   const allowRefresh = sync?.refresh === true
@@ -200,10 +223,23 @@ export async function completeExternalTitle(ctx, agent, inputMessages, signal, p
   const maxInputBytes = inherited?.maxInputBytes ? Math.max(policy.maxInputBytes, inherited.maxInputBytes) : policy.maxInputBytes
   const maxOutputTokens = inherited?.maxOutputTokens ? Math.max(policy.maxOutputTokens, inherited.maxOutputTokens) : policy.maxOutputTokens
   const timeoutMs = inherited?.timeoutMs ? Math.max(policy.timeoutMs, inherited.timeoutMs) : policy.timeoutMs
+  const validHumanSeqs = collectCommittedHumanSeqs(agent.session)
+  const validHumanSeqSet = validHumanSeqs ? new Set(validHumanSeqs) : null
   const rawSeqs = messages
     .map(message => message.seq)
-    .filter(seq => Number.isSafeInteger(seq) && seq >= 0)
-  const messageSeqs = rawSeqs.length > 0 ? [...new Set(rawSeqs)].sort((a, b) => a - b) : [0]
+    .filter(seq => Number.isSafeInteger(seq) && seq >= 0 && (!validHumanSeqSet || validHumanSeqSet.has(seq)))
+  let messageSeqs = [...new Set(rawSeqs)].sort((a, b) => a - b)
+  if (messageSeqs.length === 0 && validHumanSeqs) {
+    const committedFromTitle = collectTitleMessages(agent.session)
+      .map(message => message.seq)
+      .filter(seq => Number.isSafeInteger(seq) && seq >= 0 && validHumanSeqSet.has(seq))
+    messageSeqs = committedFromTitle.length > 0
+      ? [...new Set(committedFromTitle)].sort((a, b) => a - b)
+      : validHumanSeqs.length > 0 ? [validHumanSeqs.at(-1)] : []
+  }
+  // DSH V4 log format requires every session/title-llm-request and non-user session/title
+  // to cite at least one distinct earlier human user/message event. Never fabricate [0].
+  if (messageSeqs.length === 0) return false
   const expectedSeq = current?.eventSeq
   const response = await executeSessionTitleLlm({ llm }, {
     provider: route.provider, model: route.model, maxInputBytes,
@@ -240,8 +276,20 @@ export async function completeExternalTitle(ctx, agent, inputMessages, signal, p
     && latest?.source?.provider !== 'dsh-host-native-title') {
     return false
   }
-  const committedSeqs = collectTitleMessages(agent.session).map(message => message.seq).filter(seq => Number.isSafeInteger(seq) && seq >= 0)
-  agent.session.append('session/title', { title, messageSeqs: committedSeqs.length > 0 ? committedSeqs : messageSeqs,
+  const latestHumanSeqs = collectCommittedHumanSeqs(agent.session)
+  const latestHumanSeqSet = latestHumanSeqs ? new Set(latestHumanSeqs) : null
+  const committedSeqs = [...new Set(
+    collectTitleMessages(agent.session)
+      .map(message => message.seq)
+      .filter(seq => Number.isSafeInteger(seq) && seq >= 0 && (!latestHumanSeqSet || latestHumanSeqSet.has(seq))),
+  )].sort((a, b) => a - b)
+  const finalSeqs = committedSeqs.length > 0
+    ? committedSeqs
+    : latestHumanSeqSet
+      ? messageSeqs.filter(seq => latestHumanSeqSet.has(seq))
+      : messageSeqs
+  if (finalSeqs.length === 0) return false
+  agent.session.append('session/title', { title, messageSeqs: finalSeqs,
     source: { kind: 'provider', provider: 'dsh-host-dsh-title', model: response.model } })
   await ctx.sessionPersistence?.flush?.()
   if (sync?.peer && sync?.threadId && !signal?.aborted) {

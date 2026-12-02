@@ -1,4 +1,4 @@
-import { nativeRemoteDescriptors, REMOTE_PACKAGE } from './remote-contract.mjs'
+import { nativeRemoteDescriptors, subagentRemoteDescriptors, REMOTE_PACKAGE } from './remote-contract.mjs'
 
 /** Adds scoped, validated methods to the existing authenticated DSH Gateway. */
 export async function installNativeRemote(ctx, driver) {
@@ -16,15 +16,25 @@ export async function installNativeRemote(ctx, driver) {
     recovery(agent) { return driver.recovery(agent) }
     liveStatus(agent) { return driver.liveStatus(agent) }
     reconcile(agent, confirmation) { return driver.reconcile(agent, confirmation) }
+    restartThread(agent) { return driver.restartThread(agent) }
+    subagentRecovery(sessionId) { return driver.subagentRecovery(sessionId) }
+    subagentReconcile(sessionId, confirmation) { return driver.subagentReconcile(sessionId, confirmation) }
   }
   // Standard decorators lowered explicitly because this plugin ships as JavaScript.
-  for (const method of ['catalog', 'selectAgent', 'configure', 'recovery', 'liveStatus', 'reconcile', 'delegationTargets']) Remote(method)(DshHostRemote.prototype[method], {
+  for (const method of ['catalog', 'selectAgent', 'configure', 'recovery', 'liveStatus', 'reconcile', 'restartThread', 'delegationTargets']) Remote(method)(DshHostRemote.prototype[method], {
+    kind: 'method', name: method, static: false, private: false,
+    addInitializer: initialize => initializers.push(initialize),
+  })
+  for (const method of ['subagentRecovery', 'subagentReconcile']) Remote({
+    name: method,
+    resources: { session: sessionId => sessionId },
+  })(DshHostRemote.prototype[method], {
     kind: 'method', name: method, static: false, private: false,
     addInitializer: initialize => initializers.push(initialize),
   })
   ctx.effect(() => ctx.typert.register({
     package: REMOTE_PACKAGE, face: 'host', schemas: [],
-    model: { services: [], events: [], objects: [] }, invocations: nativeRemoteDescriptors,
+    model: { services: [], events: [], objects: [] }, invocations: [...nativeRemoteDescriptors, ...subagentRemoteDescriptors],
   }), 'dsh-host: native Remote contract')
   ctx.plugin(DshHostRemote)
 }

@@ -99,28 +99,28 @@ export function dshParseAntigravityStartupMilestone(line) {
   if (typeof line !== 'string' || !line.trim()) return null;
 
   if (/token\s+(?:refresh|validation)\s+failed\s+due\s+to\s+network\s+error/iu.test(line)) {
-    return { phase: 'retrying', label: 'OAuth 刷新遇到网络抖动，准备重试…' };
+    return { phase: 'retrying', label: 'OAuth 刷新遇到网络抖动，准备重试' };
   }
 
   const retryMatch = line.match(/Run:\s+attempt\s+(\d+)\s+failed\s+\((.+)\),\s+retrying\s+in\s+(\S+)/iu);
   if (retryMatch) {
     return {
       phase: 'retrying',
-      label: `模型请求失败，第 ${retryMatch[1]} 次自动重试（${retryMatch[3]} 后）…`,
+      label: `模型请求失败，第 ${retryMatch[1]} 次自动重试（${retryMatch[3]} 后）`,
       detail: dshAgyVisClip(retryMatch[2], 120),
     };
   }
 
   if (/streamGenerateContent\?alt=sse/iu.test(line)) {
-    return { phase: 'requesting', label: '已收到模型响应流，正在解析…' };
+    return { phase: 'requesting', label: '已收到模型响应流，正在解析' };
   }
 
   if (/Sending user message to conversation|Print mode:\s+conversation=/iu.test(line)) {
-    return { phase: 'sending', label: '已发送给模型，等待首响应…' };
+    return { phase: 'sending', label: '已发送给模型，等待首响应' };
   }
 
   if (/(?:starting|connecting|initialized?|loading)\s+mcp|mcp\s+server/iu.test(line)) {
-    return { phase: 'mcp', label: '正在加载 MCP 工具…' };
+    return { phase: 'mcp', label: '正在加载 MCP 工具' };
   }
 
   if (/Cache\(loadCodeAssistResponse\):\s*Singleflight refresh failed/iu.test(line)) {
@@ -128,7 +128,7 @@ export function dshParseAntigravityStartupMilestone(line) {
   }
 
   if (/silent auth|loadCodeAssist|Eligibility|oauth2\.googleapis\.com|consumerOAuth|Refreshing OAuth/iu.test(line)) {
-    return { phase: 'auth', label: '正在校验登录与网络…' };
+    return { phase: 'auth', label: '正在校验登录与网络' };
   }
 
   return null;

@@ -9,6 +9,7 @@ import { fileURLToPath as dshAgyFileURLToPath } from 'node:url';
 export const DSH_AGY_HISTORY_BUDGET_BYTES = 8 * 1024 * 1024;
 export const DSH_AGY_MAX_TRAJECTORY_BYTES = 16 * 1024 * 1024;
 export const DSH_AGY_CATALOG_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DSH_AGY_QUOTA_REFRESH_MIN_INTERVAL_MS = 180_000;
 export const DSH_AGY_GEMINI_CONTEXT_WINDOW_TOKENS = 516_000;
 export const DSH_AGY_AUTO_COMPACT_RATIO = 0.8;
 const DSH_AGY_CATALOG_CACHE_VERSION = 3;
@@ -29,6 +30,13 @@ function dshAgySafeCount(value) {
 function dshAgyTrimText(text, limit, suffix) {
   if (typeof text !== 'string' || text.length <= limit) return text;
   return text.slice(0, limit) + suffix;
+}
+
+export function dshAntigravityQuotaRefreshMinIntervalMs(environment = process.env) {
+  const raw = environment?.DSH_AGY_QUOTA_REFRESH_INTERVAL_MS;
+  if (typeof raw !== 'string' || !raw.trim()) return DSH_AGY_QUOTA_REFRESH_MIN_INTERVAL_MS;
+  const parsed = Number(raw.trim());
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DSH_AGY_QUOTA_REFRESH_MIN_INTERVAL_MS;
 }
 
 export function dshAntigravityAutoCompactThreshold(windowTokens = DSH_AGY_GEMINI_CONTEXT_WINDOW_TOKENS, ratio = DSH_AGY_AUTO_COMPACT_RATIO) {

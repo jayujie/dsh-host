@@ -35,21 +35,24 @@ test('NativeLiveStatusTracker tracks full turn lifecycle across tools, thinking,
   const tracker = new NativeLiveStatusTracker({ now: () => now })
   assert.deepEqual(tracker.snapshot('s1'), { active: false })
 
-  tracker.start('s1', { harnessId: 'antigravity', phase: 'preparing', label: '正在准备会话…' })
+  tracker.start('s1', { harnessId: 'antigravity', phase: 'preparing', label: '正在准备会话' })
   assert.equal(tracker.snapshot('s1').phase, 'preparing')
 
   now += 500
   tracker.observeNotification('s1', { method: 'turn/started', params: {} })
   assert.equal(tracker.snapshot('s1').phase, 'starting')
+  assert.doesNotMatch(tracker.snapshot('s1').label, /(?:\u2026|\.{3})$/)
 
-  tracker.start('s-codex', { harnessId: 'codex', phase: 'dispatching', label: '正在启动 Codex 并派发指令…' })
+  tracker.start('s-codex', { harnessId: 'codex', phase: 'dispatching', label: '正在启动 Codex 并派发指令' })
   tracker.observeNotification('s-codex', { method: 'turn/started', params: {} })
   assert.equal(tracker.snapshot('s-codex').phase, 'requesting')
+  assert.doesNotMatch(tracker.snapshot('s-codex').label, /(?:\u2026|\.{3})$/)
   tracker.clear('s-codex')
 
   now += 1200
   tracker.observeNotification('s1', { method: 'item/reasoning/textDelta', params: { delta: '分析中' } })
   assert.equal(tracker.snapshot('s1').phase, 'thinking')
+  assert.doesNotMatch(tracker.snapshot('s1').label, /(?:\u2026|\.{3})$/)
 
   now += 800
   tracker.observeNotification('s1', { method: 'item/started', params: { item: { id: 't1', type: 'toolExecution', toolName: 'read_file' } } })
@@ -59,6 +62,7 @@ test('NativeLiveStatusTracker tracks full turn lifecycle across tools, thinking,
   now += 500
   tracker.observeNotification('s1', { method: 'item/started', params: { item: { id: 't2', type: 'commandExecution', command: 'dir' } } })
   assert.match(tracker.snapshot('s1').label, /2 个工具/)
+  assert.doesNotMatch(tracker.snapshot('s1').label, /(?:\u2026|\.{3})$/)
 
   now += 500
   tracker.observeNotification('s1', { method: 'item/completed', params: { item: { id: 't1', type: 'toolExecution' } } })
@@ -67,10 +71,12 @@ test('NativeLiveStatusTracker tracks full turn lifecycle across tools, thinking,
   now += 500
   tracker.observeNotification('s1', { method: 'item/completed', params: { item: { id: 't2', type: 'commandExecution' } } })
   assert.equal(tracker.snapshot('s1').phase, 'thinking')
+  assert.equal(tracker.snapshot('s1').label, '工具完成，继续推理中')
 
   now += 500
   tracker.observeNotification('s1', { method: 'item/agentMessage/delta', params: { delta: '好的' } })
   assert.equal(tracker.snapshot('s1').phase, 'responding')
+  assert.doesNotMatch(tracker.snapshot('s1').label, /(?:\u2026|\.{3})$/)
 
   tracker.observeNotification('s1', { method: 'turn/completed', params: {} })
   assert.deepEqual(tracker.snapshot('s1'), { active: false })

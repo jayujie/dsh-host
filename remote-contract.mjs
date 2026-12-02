@@ -58,11 +58,23 @@ function liveStatus(value) {
   return result
 }
 
+function restartResult(value) {
+  const result = object(value)
+  if (result.status !== 'scheduled') throw new TypeError('Invalid restart status')
+  if (!['codex', 'claude-code', 'antigravity'].includes(result.agentId)) throw new TypeError('Invalid restart agent')
+  return result
+}
+
 const codec = (typeSymbol, parse) => ({ mode: 'strict', typeSymbol, create: () => ({ parse }) })
 const agentParameter = { name: 'agent', wire: 'agentId', source: 'lookup', lookup: 'agent', codec: codec('@deepseek-ai/dsh-session/types#SessionId', string) }
+const sessionParameter = { name: 'sessionId', wire: 'sessionId', source: 'json', codec: codec('@deepseek-ai/dsh-session/types#SessionId', string) }
 const descriptor = (method, parameters, result) => ({
   id: `${REMOTE_PACKAGE}#dshHost/${method}`, service: 'dshHost', namespace: 'dshHost', method,
   invocation: { kind: 'direct' }, parameters: [agentParameter, ...parameters], result,
+})
+const sessionDescriptor = (method, parameters, result) => ({
+  id: `${REMOTE_PACKAGE}#dshHost/${method}`, service: 'dshHost', namespace: 'dshHost', method,
+  invocation: { kind: 'direct' }, parameters: [sessionParameter, ...parameters], result,
 })
 
 export const nativeRemoteDescriptors = [
@@ -71,6 +83,7 @@ export const nativeRemoteDescriptors = [
   descriptor('recovery', [], codec('DshHostRecovery', recovery)),
   descriptor('liveStatus', [], codec('DshHostLiveStatus', liveStatus)),
   descriptor('reconcile', [{ name: 'confirmation', wire: 'confirmation', source: 'json', codec: codec('DshHostRecoveryConfirmation', recoveryConfirmation) }], codec('DshHostRecovery', recovery)),
+  descriptor('restartThread', [], codec('DshHostRestartResult', restartResult)),
   descriptor('selectAgent', [{ name: 'harnessId', wire: 'harnessId', source: 'json', codec: codec('HarnessId', value => {
     if (!['codex', 'claude-code', 'antigravity', 'deepseek-harness'].includes(value)) throw new TypeError('Unsupported Agent')
     return value
@@ -78,4 +91,9 @@ export const nativeRemoteDescriptors = [
   descriptor('configure', [{ name: 'configuration', wire: 'configuration', source: 'json', codec: codec('HarnessConfiguration', configuration) }], codec('DshHostCatalog', catalog)),
 ]
 
-export const nativeRemoteContribution = { package: REMOTE_PACKAGE, descriptors: nativeRemoteDescriptors }
+export const subagentRemoteDescriptors = [
+  sessionDescriptor('subagentRecovery', [], codec('DshHostRecovery', recovery)),
+  sessionDescriptor('subagentReconcile', [{ name: 'confirmation', wire: 'confirmation', source: 'json', codec: codec('DshHostRecoveryConfirmation', recoveryConfirmation) }], codec('DshHostRecovery', recovery)),
+]
+
+export const nativeRemoteContribution = { package: REMOTE_PACKAGE, descriptors: [...nativeRemoteDescriptors, ...subagentRemoteDescriptors] }

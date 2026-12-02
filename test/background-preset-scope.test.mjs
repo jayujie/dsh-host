@@ -18,7 +18,7 @@ test('external Claude preset explicitly owns its standard shell and job tools ra
     assert.ok(agy.plugins.some(p=>p.name==='@deepseek-ai/dsh-tool-pwsh'))
     assert.ok(agy.plugins.some(p=>p.name==='@deepseek-ai/dsh-tool-jobs'))
     assert.equal(agy.plugins.some(p=>String(p.name).includes('native-command-preset')),true)
-    assert.equal(codex.plugins.some(p=>String(p.name).includes('native-command-preset')),false)
+    assert.equal(codex.plugins.some(p=>String(p.name).includes('native-command-preset')),true)
     assert.equal(codex.plugins.some(p=>p.name==='@deepseek-ai/dsh-tool-pwsh'),false)
   }finally{await driver.dispose()}
 })

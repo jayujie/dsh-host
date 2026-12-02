@@ -1,5 +1,7 @@
 import { hostRecord, isHostRecord } from './host-identity.mjs'
 import { createHash } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { presetForEngine, engineLabel, hostProvider } from './external-engines.mjs'
 import path from 'node:path'
 import { NativeTurnProjector } from './native-turn-projector.mjs'
@@ -139,11 +141,95 @@ function formatImportListTitle(raw, { isPreview = false } = {}) {
   return `${cleaned.slice(0, 120).trimEnd()}…`
 }
 
+const IMPORT_LIST_PAGE_LIMIT = 30
+const IMPORT_LIST_CACHE_TTL_MS = 30_000
+const IMPORT_TITLE_FALLBACK_MAX_ZSTD = 12
+const IMPORT_TITLE_CACHE_VERSION = 1
+
+function dshHomeDir(env = process.env) {
+  return env?.DSH_HOME ? path.resolve(env.DSH_HOME) : path.join(homedir(), '.dsh')
+}
+
+function importTitleCachePath(env = process.env) {
+  return path.join(dshHomeDir(env), 'dsh-host', 'import-title-cache-v1.json')
+}
+
+function projCacheSessionsDir(env = process.env) {
+  return path.join(dshHomeDir(env), 'storages', 'session_projcache', 'sessions')
+}
+
 /** Imports observations, never executes a tool or submits a model turn. */
 export class NativeSessionImporter {
   #pending = new Map()
   #storedMetaCache = new Map()
+  #diskMetaLoaded = false
+  #projCacheFiles = new Map()
+  #listCache = new Map()
   constructor(ctx, driver, helpers) { this.ctx = ctx; this.driver = driver; this.helpers = helpers }
+  async #loadDiskMetaCache() {
+    if (this.#diskMetaLoaded || !this.driver) return
+    this.#diskMetaLoaded = true
+    try {
+      const raw = JSON.parse(await readFile(importTitleCachePath(), 'utf8'))
+      if (raw?.version !== IMPORT_TITLE_CACHE_VERSION || !raw.entries || typeof raw.entries !== 'object') return
+      for (const [k, v] of Object.entries(raw.entries)) {
+        this.#storedMetaCache.set(k, v ?? null)
+      }
+    } catch {}
+  }
+  async #saveDiskMetaCache() {
+    if (!this.driver) return
+    try {
+      const target = importTitleCachePath()
+      await mkdir(path.dirname(target), { recursive: true })
+      const entries = Object.fromEntries([...this.#storedMetaCache.entries()].slice(-512))
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+      await writeFile(tmp, JSON.stringify({ version: IMPORT_TITLE_CACHE_VERSION, entries }), 'utf8')
+      await rename(tmp, target)
+    } catch {}
+  }
+  async #readProjCacheTitles(harnessId, missing, neededCwds, known) {
+    if (!this.driver || missing.size === 0) return
+    const dir = projCacheSessionsDir()
+    let files
+    try { files = (await readdir(dir)).filter(name => name.endsWith('.json')) } catch { return }
+    const concurrency = Math.min(12, files.length)
+    let cursor = 0
+    const inspectFile = async name => {
+      if (missing.size === 0) return
+      const full = path.join(dir, name)
+      try {
+        const st = await stat(full)
+        let entry = this.#projCacheFiles.get(name)
+        if (!entry || entry.size !== st.size || Math.trunc(entry.mtimeMs) !== Math.trunc(st.mtimeMs)) {
+          const parsed = JSON.parse(await readFile(full, 'utf8'))
+          const rows = parsed?.record?.rows
+          const obs = rows?.dshHostObservation?.val ?? rows?.codexHostObservation?.val
+          const title = typeof rows?.title?.val === 'string' ? rows.title.val.trim() : ''
+          const cwd = canonicalImportCwd(parsed?.record?.identity?.cwd)
+          entry = {
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            cwd,
+            harnessId: typeof obs?.harnessId === 'string' ? obs.harnessId : null,
+            threadId: typeof obs?.threadId === 'string' ? obs.threadId : null,
+            title,
+          }
+          if (this.#projCacheFiles.size > 1024) this.#projCacheFiles.clear()
+          this.#projCacheFiles.set(name, entry)
+        }
+        if (!entry.threadId || !entry.title || entry.harnessId !== harnessId) return
+        if (neededCwds.size > 0 && entry.cwd && !neededCwds.has(entry.cwd)) return
+        if (missing.has(entry.threadId)) {
+          known.set(entry.threadId, entry.title)
+          missing.delete(entry.threadId)
+        }
+      } catch {}
+    }
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (cursor < files.length && missing.size > 0) await inspectFile(files[cursor++])
+    }))
+  }
   async #knownDshTitles(harnessId, threadRows) {
     const known = new Map()
     const missing = new Set()
@@ -168,7 +254,12 @@ export class NativeSessionImporter {
         }
       } catch {}
     }
+    if (missing.size === 0) return known
+    // Fast path: read DSH's persisted session_projcache JSON files (no .zstd decompression).
+    await this.#readProjCacheTitles(harnessId, missing, neededCwds, known)
     if (missing.size === 0 || typeof this.ctx?.sessionPersistence?.list !== 'function') return known
+    await this.#loadDiskMetaCache()
+    let diskDirty = false
     try {
       const stored = await this.ctx.sessionPersistence.list()
       const candidates = []
@@ -176,9 +267,21 @@ export class NativeSessionImporter {
         if (!entry?.header?.id || entry.formatStatus === 'migration-required') continue
         const entryCwd = canonicalImportCwd(entry.header.cwd)
         if (neededCwds.size > 0 && entryCwd && !neededCwds.has(entryCwd)) continue
+        const cacheKey = `${entry.header.id}:${entry.revision ?? ''}`
+        const cached = this.#storedMetaCache.get(cacheKey)
+        if (cached !== undefined) {
+          if (cached && cached.harnessId === harnessId && missing.has(cached.threadId)) {
+            known.set(cached.threadId, cached.title)
+            missing.delete(cached.threadId)
+          }
+          continue
+        }
         candidates.push(entry)
-        if (candidates.length >= 200) break
       }
+      if (missing.size === 0 || candidates.length === 0) return known
+      // Prioritize newest sessions and bound cold .zstd reads so listing never blocks for seconds.
+      candidates.sort((a, b) => (b.updatedAt ?? b.header?.createdAt ?? 0) - (a.updatedAt ?? a.header?.createdAt ?? 0))
+      const bounded = candidates.slice(0, IMPORT_TITLE_FALLBACK_MAX_ZSTD)
       const inspectOne = async entry => {
         if (missing.size === 0) return
         const cacheKey = `${entry.header.id}:${entry.revision ?? ''}`
@@ -206,23 +309,49 @@ export class NativeSessionImporter {
           } catch {}
           if (this.#storedMetaCache.size > 512) this.#storedMetaCache.clear()
           this.#storedMetaCache.set(cacheKey, meta)
+          diskDirty = true
         }
         if (meta && meta.harnessId === harnessId && missing.has(meta.threadId)) {
           known.set(meta.threadId, meta.title)
           missing.delete(meta.threadId)
         }
       }
-      const concurrency = Math.min(4, candidates.length)
+      const concurrency = Math.min(4, bounded.length)
       let cursor = 0
       await Promise.all(Array.from({ length: concurrency }, async () => {
-        while (cursor < candidates.length && missing.size > 0) await inspectOne(candidates[cursor++])
+        while (cursor < bounded.length && missing.size > 0) await inspectOne(bounded[cursor++])
       }))
     } catch {}
+    if (diskDirty) void this.#saveDiskMetaCache()
     return known
   }
-  async list(peer, { harnessId, query = '', cursor, offset = 0 }) {
+  async #requestThreadPage(peer, { harnessId, query = '', cursor }) {
+    if (cursor === 'end') return { data: [], nextCursor: null }
+    const base = {
+      limit: IMPORT_LIST_PAGE_LIMIT,
+      sortKey: 'updated_at',
+      ...(cursor ? { cursor } : {}),
+      ...(query.trim() ? { searchTerm: query.trim() } : {}),
+    }
+    if (harnessId === 'codex') return peer.request('thread/list', base)
+    try {
+      return await peer.request('thread/list', { ...base, dshExternalOnly: true, dshHarnessId: harnessId })
+    } catch (error) {
+      // Backwards-compatible fallback when talking to an un-restarted Host runtime.
+      if (error?.code === -32602 || /invalid|unknown|unsupported/i.test(error?.message ?? '')) {
+        return peer.request('thread/list', base)
+      }
+      throw error
+    }
+  }
+  async list(peer, { harnessId, query = '', cursor, offset = 0, refresh = false }) {
+    const cacheKey = `${harnessId}\0${query.trim()}\0${cursor ?? ''}\0${offset}`
+    if (!refresh) {
+      const cached = this.#listCache.get(cacheKey)
+      if (cached && Date.now() - cached.at < IMPORT_LIST_CACHE_TTL_MS) return cached.value
+    }
     const [page, native] = await Promise.all([
-      cursor === 'end' ? { data: [], nextCursor: null } : peer.request('thread/list', { limit: 100, sortKey: 'updated_at', ...(cursor ? { cursor } : {}), ...(query.trim() ? { searchTerm: query.trim() } : {}) }),
+      this.#requestThreadPage(peer, { harnessId, query, cursor }),
       harnessId !== 'codex'
         ? peer.request('codexhost/harness/session-import/list', { harnessId, query, offset, limit: 20 })
           .catch(error => /Harness Session import is unsupported/i.test(error?.message ?? '') ? { candidates: [], total: 0 } : Promise.reject(error))
@@ -243,11 +372,17 @@ export class NativeSessionImporter {
       return { kind: 'thread', id: row.id, title: explicitName || dshTitle || previewTitle || row.id, cwd: row.cwd, updatedAt: row.updatedAt, running: isRunning(row) ? true : null }
     })
     rows.push(...native.candidates.map(row => ({ ...row, updatedAt: row.updatedAt > 100000000000 ? row.updatedAt / 1000 : row.updatedAt, id: row.nativeSessionId, kind: 'native', title: formatImportListTitle(row.title) || row.nativeSessionId })))
-    return { rows, nextCursor: page.nextCursor ?? null, nextOffset: offset + 20 < native.total ? offset + 20 : null, nativeTotal: native.total }
+    const value = { rows, nextCursor: page.nextCursor ?? null, nextOffset: offset + 20 < native.total ? offset + 20 : null, nativeTotal: native.total }
+    if (this.#listCache.size > 64) this.#listCache.clear()
+    this.#listCache.set(cacheKey, { at: Date.now(), value })
+    return value
   }
   import(peer, input) {
     const key = `${input.harnessId}:${input.kind}:${input.id}`
-    if (!this.#pending.has(key)) this.#pending.set(key, this.#import(peer, input).finally(() => this.#pending.delete(key)))
+    if (!this.#pending.has(key)) this.#pending.set(key, this.#import(peer, input).finally(() => {
+      this.#pending.delete(key)
+      for (const k of this.#listCache.keys()) if (k.startsWith(`${input.harnessId}\0`)) this.#listCache.delete(k)
+    }))
     return this.#pending.get(key)
   }
   async #existing(id, threadId, harnessId) {

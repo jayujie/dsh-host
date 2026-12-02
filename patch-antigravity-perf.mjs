@@ -657,7 +657,7 @@ var EFFORT_LABEL_SUFFIX_PATTERN = /\\s*\\((?:low|medium|high|xhigh|max)\\)$/iu;`
   source = replace(
     source,
     '  #quotaAbort = new AbortController();',
-    '  #quotaAbort = new AbortController();\n  #dshRefreshAbort = new AbortController();\n  #dshBgRefreshStarted = false;\n  #dshBgRefresh = null;',
+    '  #quotaAbort = new AbortController();\n  #dshQuotaLastAttemptAt = 0;\n  #dshRefreshAbort = new AbortController();\n  #dshBgRefreshStarted = false;\n  #dshBgRefresh = null;',
     'track background Antigravity catalog refresh abort controller',
   );
 
@@ -1711,6 +1711,33 @@ var EFFORT_LABEL_SUFFIX_PATTERN = /\\s*\\((?:low|medium|high|xhigh|max)\\)$/iu;`
   // sourceHistory.snapshot() only contains settled turns and cloneNativeConversationDb
   // takes an isolated WAL-safe snapshot truncated to retainedTurns.length.`,
     'allow Antigravity fork from settled checkpoints while source Turn is active',
+  );
+
+  // 8. Throttle AntigravityAdapter.refreshCredits() so `agy --print=/usage` runs at most once per 3 minutes.
+  source = replace(
+    source,
+    `  refreshCredits() {
+    if (this.#quotaRefresh)
+      return this.#quotaRefresh;
+    this.#quotaRefresh = this.#loadQuota().finally(() => {
+      this.#quotaRefresh = null;
+    });
+    return this.#quotaRefresh;
+  }`,
+    `  refreshCredits(options = {}) {
+    if (this.#quotaRefresh)
+      return this.#quotaRefresh;
+    const minIntervalMs = dshAntigravityQuotaRefreshMinIntervalMs(this.#environment);
+    if (!options?.force && minIntervalMs > 0 && this.#dshQuotaLastAttemptAt > 0 && Date.now() - this.#dshQuotaLastAttemptAt < minIntervalMs) {
+      return Promise.resolve(this.#quota);
+    }
+    this.#dshQuotaLastAttemptAt = Date.now();
+    this.#quotaRefresh = this.#loadQuota().finally(() => {
+      this.#quotaRefresh = null;
+    });
+    return this.#quotaRefresh;
+  }`,
+    'throttle AntigravityAdapter.refreshCredits to at most once every 3 minutes',
   );
 
   return source;

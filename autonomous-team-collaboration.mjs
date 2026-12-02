@@ -1,5 +1,6 @@
 import { hostRecord, isHostRecord } from './host-identity.mjs'
 import { replyMapping, readRecentTurns } from './native-replies.mjs'
+import { resolveAgentModelSelection } from './native-model-selection.mjs'
 
 export const AUTONOMOUS_COLLABORATION = hostRecord('autonomous-collaboration')
 const permitted = name => /^team_task_(create|list|get|update)$/.test(name)
@@ -63,7 +64,7 @@ export class AutonomousTeamCollaboration {
         if (!hostTurnId) return failure('COLLABORATION_NATIVE_TURN_INACTIVE', 'No single active native Turn owns this request. Send a new message through DSH to use collaboration tools.')
         const signature = JSON.stringify([request.name, request.arguments ?? {}])
         const receipts = agent.session.snapshotEvents().filter(event => isHostRecord(event.type, 'autonomous-collaboration') && event.ignorable === true && event.data.threadId === request.threadId && event.data.hostTurnId === hostTurnId && event.data.id === request.id)
-        const toolSet = await this.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal })
+        const toolSet = await this.ctx.tools.resolve({ agent, modelSelection: resolveAgentModelSelection(this.ctx, agent, this.owner(agent)), signal })
         try {
           const schemas = this.ctx.tools.schemas(agent, toolSet).filter(tool => permitted(tool.name))
           if (!schemas.length) return failure('COLLABORATION_TEAM_UNAVAILABLE', 'The shared task board is not available to this agent.')

@@ -33,7 +33,7 @@
           child.stderr?.on("data", chunk => { stderrTail = (stderrTail + chunk.toString()).slice(-8192); });
           return child;
         },
-        env: withNodeRuntimeOnPath({ ...dshCollaborationChildEnvironment(environment), ...dshNativeWebEnvironment(environment), ...dshUnifiedWakeEnvironment(environment), CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT, CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP }),
+        env: withNodeRuntimeOnPath({ ...dshCollaborationChildEnvironment(environment), ...dshNativeWebEnvironment(environment), ...dshUnifiedWakeEnvironment(environment), CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT }),
         abortController: input.controller,
       }});
       const timer = setTimeout(() => input.controller.abort(), 80000);

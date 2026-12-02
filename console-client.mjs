@@ -87,15 +87,62 @@ function dhCard(title, body, props = {}) {
     headerRight ? h('div', { className: 'dh-card-head' }, h('h3', null, title), headerRight) : h('h3', null, title),
     body)
 }
-function useConsoleData(remote, input) {
-  const key = JSON.stringify(input), [revision, setRevision] = useState(0), [state, setState] = useState({ loading: true })
+const dhConsoleCaches = new WeakMap()
+function dhCacheFor(remote) {
+  let map = dhConsoleCaches.get(remote)
+  if (!map) { map = new Map(); dhConsoleCaches.set(remote, map) }
+  return map
+}
+function dhInvalidateConsoleCache(remote, predicate) {
+  const map = dhConsoleCaches.get(remote)
+  if (!map) return
+  for (const k of map.keys()) if (predicate(k)) map.delete(k)
+}
+function useConsoleData(remote, input, options = {}) {
+  const staleMs = options.staleMs ?? 0
+  const sendRefreshOnReload = options.sendRefreshOnReload === true
+  const key = JSON.stringify(input)
+  const cache = dhCacheFor(remote)
+  const [revision, setRevision] = useState(0)
+  const initialHit = cache.get(key)
+  const [state, setState] = useState(
+    initialHit ? { key, loading: false, data: initialHit.data, updatedAt: initialHit.updatedAt } : { key, loading: true },
+  )
+  const lastReloadRef = useRef(0)
   useEffect(() => {
     let current = true
-    setState(s => ({ ...(s.key === key ? s : {}), key, loading: true, error: undefined }))
-    remote.request(input).then(dhReply).then(data => { if (current) setState({ key, loading: false, data, updatedAt: Date.now() }) }).catch(error => { if (current) setState(s => ({ ...s, key, loading: false, error: error.message })) })
+    const manualReload = revision !== lastReloadRef.current
+    lastReloadRef.current = revision
+    const hit = cache.get(key)
+    if (!manualReload && hit && staleMs > 0 && Date.now() - hit.updatedAt < staleMs) {
+      setState({ key, loading: false, data: hit.data, updatedAt: hit.updatedAt })
+      return () => { current = false }
+    }
+    setState(s => {
+      const retained = s.key === key ? s : hit ? { data: hit.data, updatedAt: hit.updatedAt } : {}
+      return { ...retained, key, loading: true, error: undefined }
+    })
+    const payload = manualReload && sendRefreshOnReload ? { ...input, refresh: true } : input
+    remote.request(payload).then(dhReply).then(data => {
+      const updatedAt = Date.now()
+      if (cache.size > 64) cache.clear()
+      cache.set(key, { data, updatedAt })
+      if (current) setState({ key, loading: false, data, updatedAt })
+    }).catch(error => {
+      if (current) setState(s => {
+        const retained = s.key === key ? s : hit ? { data: hit.data, updatedAt: hit.updatedAt } : {}
+        return { ...retained, key, loading: false, error: error.message }
+      })
+    })
     return () => { current = false }
   }, [remote, key, revision])
-  return [state.key === key ? state : { loading: true }, () => setRevision(r => r + 1)]
+  const visible = state.key === key
+    ? state
+    : (() => {
+        const hit = cache.get(key)
+        return hit ? { key, loading: false, data: hit.data, updatedAt: hit.updatedAt } : { loading: true }
+      })()
+  return [visible, () => setRevision(r => r + 1)]
 }
 function dhFeedback(state) {
   return state.error
@@ -282,7 +329,7 @@ function dhImportSummary(item) {
 function DhImports({ remote, openSession }) {
   const [agent, setAgent] = useState('codex'), [query, setQuery] = useState(''), [search, setSearch] = useState(''), [page, setPage] = useState({}), [selected, setSelected] = useState(null), [idle, setIdle] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(''), [imported, setImported] = useState(null)
   const operation = useRef(false)
-  const [s, reload] = useConsoleData(remote, { action: 'sessions', harnessId: agent, query: search, ...page })
+  const [s, reload] = useConsoleData(remote, { action: 'sessions', harnessId: agent, query: search, ...page }, { staleMs: 60_000, sendRefreshOnReload: true })
   const choose = id => { setAgent(id); setPage({}); setSelected(null); setIdle(false); setError('') }
   const reopen = async target => {
     try { await openSession(target.sessionId, target); setSelected(null) }
@@ -293,6 +340,7 @@ function DhImports({ remote, openSession }) {
     operation.current = true; setBusy(true); setError('')
     try {
       const r = dhReply(await remote.request({ action: 'import', harnessId: agent, kind: selected.kind, id: selected.id, acknowledgeIdle: idle }))
+      dhInvalidateConsoleCache(remote, k => k.includes('"action":"sessions"') && k.includes(`"harnessId":"${agent}"`))
       const nextImported = { sessionId: r.sessionId, title: selected.title, workspaceId: r.workspaceId, workspaceTitle: r.workspaceTitle, cwd: r.cwd ?? selected.cwd, workspaceCreated: r.workspaceCreated === true, reused: r.reused === true, unarchived: r.unarchived === true }
       setImported(nextImported); setSelected(null)
       await reopen(nextImported)
@@ -318,7 +366,7 @@ function DhImports({ remote, openSession }) {
       h('p', { className: 'dh-sub' }, '将按原工作目录归入对应工作区（若尚无此工作区则自动新建；若会话已归档则自动恢复）。'),
       h('label', { className: 'dh-check' }, h('input', { type: 'checkbox', checked: idle, onChange: e => setIdle(e.target.checked), disabled: busy }), '我已停止原客户端中的此会话，避免两边同时写入'),
       h('div', { className: 'dh-actions' }, dhButton(busy ? '正在导入…' : '导入到 DSH 并打开', startImport, { className: 'dh-primary', disabled: !idle || busy }), dhButton('取消', () => setSelected(null), { disabled: busy }))) : null,
-    s.data && !s.loading ? h('div', { className: 'dh-session-list' }, s.data.rows.length ? s.data.rows.map(row =>
+    s.data ? h('div', { className: 'dh-session-list' }, s.data.rows.length ? s.data.rows.map(row =>
       h('article', { className: `dh-session ${selected?.id === row.id && selected?.kind === row.kind ? 'dh-session-active' : ''}`.trim(), key: `${row.kind}:${row.id}` },
         h('div', { className: 'dh-session-copy' },
           h('div', { className: 'dh-session-top' },

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { nativeRemoteDescriptors } from '../remote-contract.mjs'
+import { nativeRemoteDescriptors, subagentRemoteDescriptors, nativeRemoteContribution } from '../remote-contract.mjs'
 
 test('native endpoints require the authorized Agent lookup and cannot target arbitrary Host Threads', () => {
   for (const descriptor of nativeRemoteDescriptors) {
@@ -11,6 +11,19 @@ test('native endpoints require the authorized Agent lookup and cannot target arb
     assert.equal(descriptor.parameters[0].codec.typeSymbol, '@deepseek-ai/dsh-session/types#SessionId')
     assert.equal(new Set(descriptor.parameters.map(parameter => parameter.wire)).size, descriptor.parameters.length)
     assert.equal(descriptor.parameters.some(parameter => /threadId|token|url/i.test(parameter.wire)), false)
+  }
+})
+
+test('subagent recovery endpoints target a SessionId without exposing Host Thread fields', () => {
+  assert.deepEqual(subagentRemoteDescriptors.map(d => d.method), ['subagentRecovery', 'subagentReconcile'])
+  for (const descriptor of subagentRemoteDescriptors) {
+    assert.deepEqual(descriptor.parameters[0], {
+      name: 'sessionId', wire: 'sessionId', source: 'json',
+      codec: descriptor.parameters[0].codec,
+    })
+    assert.equal(descriptor.parameters[0].codec.typeSymbol, '@deepseek-ai/dsh-session/types#SessionId')
+    assert.equal(descriptor.parameters.some(parameter => /threadId|token|url/i.test(parameter.wire)), false)
+    assert.ok(nativeRemoteContribution.descriptors.includes(descriptor))
   }
 })
 

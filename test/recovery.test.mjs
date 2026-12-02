@@ -57,16 +57,40 @@ for (const outcome of ['failed', 'interrupted']) test(`confirmed ${outcome} is a
   assert.equal(result.status, 'recoverable'); assert.equal(result.outcome, outcome)
 })
 
-test('missing identities, unexpected latest Turn and unknown states remain blocked', async () => {
-  for (const state of [{ ...pending, phase: 'creating', threadId: undefined, hostTurnId: undefined }, { ...pending, hostTurnId: undefined }]) {
-    const f = setup(state)
-    assert.equal((await f.driver.recovery(f.agent)).reason, 'identity-missing')
-    assert.equal(f.calls.length, 0)
-  }
+test('missing Thread identity and unknown states remain blocked; stably idle turn mismatch syncs to remote on reconcile', async () => {
+  const missingThread = setup({ ...pending, phase: 'creating', threadId: undefined, hostTurnId: undefined })
+  assert.equal((await missingThread.driver.recovery(missingThread.agent)).reason, 'identity-missing')
+  assert.equal(missingThread.calls.length, 0)
+
+  const missingTurnId = setup({ ...pending, hostTurnId: undefined })
+  const missingTurnCheck = await missingTurnId.driver.recovery(missingTurnId.agent)
+  assert.equal(missingTurnCheck.status, 'recoverable')
+  assert.equal(missingTurnCheck.reason, 'remote-idle-sync')
+  assert.equal(missingTurnCheck.outcome, 'completed')
+
   const f = setup(); f.thread.turns.push({ id: 'other-turn', status: 'completed' })
-  assert.equal((await f.driver.recovery(f.agent)).reason, 'turn-missing')
-  f.thread.turns = [{ id: 'turn-a', status: 'unknown' }]
-  assert.equal((await f.driver.recovery(f.agent)).reason, 'status-unknown')
+  const mismatch = await f.driver.recovery(f.agent)
+  assert.equal(mismatch.status, 'recoverable')
+  assert.equal(mismatch.reason, 'remote-idle-sync')
+  assert.equal(mismatch.outcome, 'completed')
+  const synced = await f.driver.reconcile(f.agent, { expected: mismatch.expected, acknowledgeStopped: true })
+  assert.equal(synced.status, 'recovered')
+  assert.equal(nativeThreadState(f.session).phase, 'ready')
+  assert.equal(nativeThreadState(f.session).lastHostTurnId, 'other-turn')
+  assert.ok(f.events.some(e => e.type === 'plugin:dsh-host/reconciled' && e.data.reason === 'remote-idle-sync' && e.data.remoteTurnId === 'other-turn'))
+
+  const emptyRemote = setup(); emptyRemote.thread.turns = []
+  const emptyCheck = await emptyRemote.driver.recovery(emptyRemote.agent)
+  assert.equal(emptyCheck.status, 'recoverable')
+  assert.equal(emptyCheck.reason, 'remote-idle-sync')
+  assert.equal(emptyCheck.outcome, undefined)
+  const emptyDone = await emptyRemote.driver.reconcile(emptyRemote.agent, { expected: emptyCheck.expected, acknowledgeStopped: true })
+  assert.equal(emptyDone.status, 'recovered')
+  assert.equal(nativeThreadState(emptyRemote.session).phase, 'ready')
+  assert.equal(nativeThreadState(emptyRemote.session).lastHostTurnId, undefined)
+
+  const unknown = setup(); unknown.thread.turns = [{ id: 'turn-a', status: 'unknown' }]
+  assert.equal((await unknown.driver.recovery(unknown.agent)).reason, 'status-unknown')
 })
 
 test('active native task remains protected, even if a previous Turn ended', async () => {
@@ -127,7 +151,10 @@ test('failure after dispatch without a confirmed Turn identity never auto-unlock
   const f = setup({ ...pending, phase: 'ready', hostTurnId: undefined })
   await assert.rejects(f.driver.run({ agent: f.agent, messages: [message], turn: 2, step: 1, signal: new AbortController().signal }), /simulated remote rejection/)
   assert.equal(nativeThreadState(f.session).phase, 'submitted')
-  assert.equal((await f.driver.recovery(f.agent)).reason, 'identity-missing')
+  const check = await f.driver.recovery(f.agent)
+  assert.equal(check.status, 'recoverable')
+  assert.equal(check.reason, 'remote-idle-sync')
+  assert.equal(nativeThreadState(f.session).phase, 'submitted', 'checking must still not auto-unlock')
   assert.equal(f.calls.filter(c => c.method === 'turn/start').length, 1)
 })
 
@@ -216,4 +243,106 @@ test('recovery contract requires Session-authorized lookup and exact confirmatio
   const parse = endpoint.parameters[1].codec.create().parse
   assert.doesNotThrow(() => parse({ expected: 'a'.repeat(64), acknowledgeStopped: true }))
   for (const invalid of [{ expected: 'a'.repeat(64) }, { expected: 'a'.repeat(64), acknowledgeStopped: true, threadId: 'other' }, { expected: 'invalid', acknowledgeStopped: true }]) assert.throws(() => parse(invalid))
+})
+
+function setupSubagent({ live = true, origin = 'subagent', preset = 'dsh-host-antigravity', harnessId = 'antigravity', mappingOwner = 'child-a', parentSession = 'parent-a' } = {}) {
+  const events = [], calls = [], resumed = [], disposed = [], mounted = []
+  const header = { id: 'child-a', cwd: 'D:/work', origin, agentPreset: preset, ...(parentSession ? { parentSession } : {}) }
+  const session = {
+    id: 'child-a', header,
+    snapshotEvents: () => events,
+    append(type, data) { const event = { type, data, seq: events.length, ...(type.startsWith('plugin:') ? { ignorable: true } : {}) }; events.push(event); return event },
+  }
+  session.append('plugin:dsh-host/thread', { version: 1, sessionId: mappingOwner, phase: 'submitted', harnessId, threadId: 'thread-child', hostTurnId: 'turn-child', localTurn: 1 })
+  let thread = { id: 'thread-child', updatedAt: 456, status: { type: 'idle' }, turns: [{ id: 'turn-child', status: 'interrupted' }] }
+  const peer = {
+    closed: new Promise(() => {}),
+    subscribe() { return () => {} },
+    close() {},
+    async request(method, params) {
+      calls.push({ method, params })
+      if (method === 'thread/read') return { thread }
+      if (method === 'thread/turns/list') return { data: thread.turns.slice(-1), nextCursor: null }
+      throw new Error('unexpected method: ' + method)
+    },
+  }
+  const agent = { id: 'child-a', session, async runMaintenance(fn) { return fn() } }
+  const helpers = { appendPluginRecord: (s, name, data) => s.append(name, data), agentEvents: () => ({ emit() {} }), AssistantStreamAccumulator: class { push(x) { return x } snapshot() { return [] } }, BlockAssembler: class { push() {} blocks() { return [] } } }
+  const ctx = {
+    agentPresets: {
+      presetForSession: s => s.header?.agentPreset ?? preset,
+      async mount(_actx, id) { mounted.push(id) },
+    },
+    agents: {
+      get: id => (live && id === 'child-a' ? agent : undefined),
+      async resume(options) {
+        resumed.push(options.resumeSessionId)
+        await options.setup?.({})
+        return { agent, async dispose() { disposed.push(options.resumeSessionId) } }
+      },
+    },
+    sessionPersistence: {
+      async flush() {},
+      async stat(id) { return id === 'child-a' ? { header } : undefined },
+      async open(id, mode) {
+        assert.equal(id, 'child-a'); assert.equal(mode, 'read')
+        return { header, async read(offset = 0, limit = 512) { return { events: events.slice(offset, offset + limit) } }, async close() {} }
+      },
+    },
+  }
+  const driver = new NativeSessionDriver(ctx, helpers, { connect: async () => peer, cancelTimeoutMs: 1, turnTimeoutMs: 1000 })
+  return { driver, session, events, calls, resumed, disposed, mounted, set thread(value) { thread = value }, get thread() { return thread } }
+}
+
+test('live subagent outcome check and reconcile unlock only the subagent own mapping', async () => {
+  const f = setupSubagent({ live: true })
+  const check = await f.driver.subagentRecovery('child-a')
+  assert.equal(check.status, 'recoverable')
+  assert.equal(check.outcome, 'interrupted')
+  assert.equal(f.resumed.length, 0)
+  const done = await f.driver.subagentReconcile('child-a', { expected: check.expected, acknowledgeStopped: true })
+  assert.equal(done.status, 'recovered')
+  assert.equal(nativeThreadState(f.session).phase, 'ready')
+  assert.equal(nativeThreadState(f.session).lastHostTurnId, 'turn-child')
+  assert.equal(f.resumed.length, 0)
+  assert.ok(f.events.some(e => e.type === 'plugin:dsh-host/reconciled' && e.data.historyReplayed === false))
+})
+
+test('cold unloaded subagent checks read-only without resume, then resumes once to reconcile and disposes', async () => {
+  const f = setupSubagent({ live: false })
+  const check = await f.driver.subagentRecovery('child-a')
+  assert.equal(check.status, 'recoverable')
+  assert.equal(check.outcome, 'interrupted')
+  assert.equal(f.resumed.length, 0, 'read-only check never resumes a cold subagent')
+  const done = await f.driver.subagentReconcile('child-a', { expected: check.expected, acknowledgeStopped: true })
+  assert.equal(done.status, 'recovered')
+  assert.deepEqual(f.resumed, ['child-a'])
+  assert.deepEqual(f.mounted, ['dsh-host-antigravity'])
+  assert.deepEqual(f.disposed, ['child-a'])
+  assert.equal(nativeThreadState(f.session).phase, 'ready')
+  assert.ok(f.events.some(e => e.type === 'plugin:dsh-host/reconciled' && e.data.historyReplayed === false))
+})
+
+test('cold subagent with mismatched remote turn after restart syncs local mapping to remote latest turn and unlocks', async () => {
+  const f = setupSubagent({ live: false })
+  f.thread = { id: 'thread-child', updatedAt: 999, status: { type: 'idle' }, turns: [{ id: 'turn-rehydrated-new', status: 'completed' }] }
+  const check = await f.driver.subagentRecovery('child-a')
+  assert.equal(check.status, 'recoverable')
+  assert.equal(check.reason, 'remote-idle-sync')
+  assert.equal(check.outcome, 'completed')
+  const done = await f.driver.subagentReconcile('child-a', { expected: check.expected, acknowledgeStopped: true })
+  assert.equal(done.status, 'recovered')
+  assert.equal(nativeThreadState(f.session).phase, 'ready')
+  assert.equal(nativeThreadState(f.session).lastHostTurnId, 'turn-rehydrated-new')
+  assert.ok(f.events.some(e => e.type === 'plugin:dsh-host/reconciled' && e.data.reason === 'remote-idle-sync' && e.data.remoteTurnId === 'turn-rehydrated-new'))
+})
+
+test('subagent recovery rejects non-subagent sessions, inherited parent mappings, and stale cold confirmations', async () => {
+  const root = setupSubagent({ live: false, origin: 'user' })
+  await assert.rejects(root.driver.subagentRecovery('child-a'), /subagent Session/)
+  const inherited = setupSubagent({ live: false, mappingOwner: 'parent-a' })
+  await assert.rejects(inherited.driver.subagentRecovery('child-a'), /fork/)
+  const cold = setupSubagent({ live: false })
+  await assert.rejects(cold.driver.subagentReconcile('child-a', { expected: '0'.repeat(64), acknowledgeStopped: true }), /not confirmed|changed/)
+  assert.equal(cold.resumed.length, 0, 'stale confirmation must fail before cold resume')
 })

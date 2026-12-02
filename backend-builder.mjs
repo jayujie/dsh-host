@@ -8,9 +8,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { patchClaudeInput } from './patch-claude-input.mjs'
 import { patchClaudeNetworkRetry } from './patch-claude-network-retry.mjs'
 import { patchClaudeCommands } from './patch-claude-commands.mjs'
+import { patchClaudeImportPerf } from './patch-claude-import-perf.mjs'
 import { patchAntigravityPerf } from './patch-antigravity-perf.mjs'
 import { patchAntigravityCollaboration } from './patch-antigravity-collaboration.mjs'
+import { patchAntigravitySteer } from './patch-antigravity-steer.mjs'
 import { patchCodexLazyStart } from './patch-codex-lazy-start.mjs'
+import { patchHostListPerf } from './patch-host-list-perf.mjs'
 import { patchedHostTools } from './patch-host-tools.mjs'
 import { patchedHostUsage } from './patch-host-usage.mjs'
 import { hostDataDirectory } from './backend-paths.mjs'
@@ -51,9 +54,12 @@ const PATCH_INPUT_FILES = [
   'patch-claude-input.mjs',
   'patch-claude-network-retry.mjs',
   'patch-claude-commands.mjs',
+  'patch-claude-import-perf.mjs',
   'patch-antigravity-perf.mjs',
   'patch-antigravity-collaboration.mjs',
+  'patch-antigravity-steer.mjs',
   'patch-codex-lazy-start.mjs',
+  'patch-host-list-perf.mjs',
   'live-token-usage.mjs',
   'keepalive-rpc-backend.txt',
   'title-rpc-backend.txt',
@@ -61,6 +67,7 @@ const PATCH_INPUT_FILES = [
   'task-stop-rpc-backend.txt',
   'native-background-bridge.mjs',
   'antigravity-collaboration.mjs',
+  'antigravity-steer.mjs',
   'antigravity-perf.mjs',
   'antigravity-visibility.mjs',
   'claude-native-web.txt',
@@ -232,6 +239,7 @@ export async function buildPatchedBackend({ sourceDir, outDir, useEsbuild = true
   runtime = replace(runtime, '`[codexhost delegation] The user mentioned ${describeTargets(mentions)}.`,', '`[dsh-host delegation] The user mentioned ${describeTargets(mentions)}.`,', 'rebrand delegation preamble to dsh-host')
   runtime = replace(runtime, 'throw new MappingStoreError("STORE_LOCKED", "Another codexhost process owns Mapping Store");', 'throw new MappingStoreError("STORE_LOCKED", "Another dsh-host process owns Mapping Store");', 'rebrand mapping store lock error to dsh-host')
   runtime = replace(runtime, 'rpcError(request, -32603, "codexhost could not handle the request")', 'rpcError(request, -32603, "dsh-host could not handle the request")', 'rebrand fallback rpc error to dsh-host')
+  runtime = patchHostListPerf(runtime, replace)
   runtime = patchCodexLazyStart(runtime, replace)
   const start = runtime.indexOf('async function runHostRuntime(input) {')
   const end = runtime.indexOf('// packages/host-runtime/src/remote-host-install.ts', start)
@@ -310,11 +318,13 @@ process.exitCode = arguments_[0] === "--codexhost-delegation-cli" ? await runDel
       if (id === 'antigravity') {
         const backgroundSdk = (await readFile(path.join(ROOT, 'native-background-bridge.mjs'), 'utf8')).replace(/^export /gm, '')
         const agyCollab = (await readFile(path.join(ROOT, 'antigravity-collaboration.mjs'), 'utf8')).replace(/^import .*native-background-bridge\.mjs['"];?\r?\n/gm, '').replace(/^export /gm, '')
+        const agySteer = (await readFile(path.join(ROOT, 'antigravity-steer.mjs'), 'utf8')).replace(/^export /gm, '')
         const agyPerf = (await readFile(path.join(ROOT, 'antigravity-perf.mjs'), 'utf8')).replace(/^export /gm, '')
         const agyVisibility = (await readFile(path.join(ROOT, 'antigravity-visibility.mjs'), 'utf8')).replace(/^export /gm, '')
-        plugin = backgroundSdk + '\n' + agyCollab + '\n' + agyPerf + '\n' + agyVisibility + '\n' + plugin
+        plugin = backgroundSdk + '\n' + agyCollab + '\n' + agySteer + '\n' + agyPerf + '\n' + agyVisibility + '\n' + plugin
         plugin = patchAntigravityPerf(plugin, replace)
         plugin = patchAntigravityCollaboration(plugin, replace)
+        plugin = patchAntigravitySteer(plugin, replace)
         plugin = replace(plugin, 'description: "使用 --dangerously-skip-permissions 运行 Antigravity CLI；codexhost 不增加工具审批或工作区限制。"', 'description: "使用 --dangerously-skip-permissions 运行 Antigravity CLI；dsh-host 不增加工具审批或工作区限制。"', 'rebrand Antigravity zh permission description to dsh-host')
         plugin = replace(plugin, 'description: "Run Antigravity CLI with --dangerously-skip-permissions. codexhost adds no tool approval or workspace restrictions.",', 'description: "Run Antigravity CLI with --dangerously-skip-permissions. dsh-host adds no tool approval or workspace restrictions.",', 'rebrand Antigravity en permission description to dsh-host')
         plugin = replace(plugin, 'throw new Error("Antigravity only supports Skip permissions (dangerous). Explicitly select Skip permissions to continue; codexhost does not enforce tool permissions.");', 'throw new Error("Antigravity only supports Skip permissions (dangerous). Explicitly select Skip permissions to continue; dsh-host does not enforce tool permissions.");', 'rebrand Antigravity permission error to dsh-host')
@@ -429,6 +439,7 @@ process.exitCode = arguments_[0] === "--codexhost-delegation-cli" ? await runDel
         plugin = replace(plugin, '          ...this.#environment,\n          CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT,', '          ...dshCollaborationChildEnvironment(this.#environment),\n          ...dshNativeWebEnvironment(this.#environment),\n          ...dshUnifiedWakeEnvironment(this.#environment),\n          CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT,', 'do not expose private bridge credentials to Claude CLI or its shell tools')
         plugin = patchClaudeNetworkRetry(plugin, replace)
         plugin = patchClaudeCommands(plugin, replace)
+        plugin = patchClaudeImportPerf(plugin, replace)
         plugin = replace(plugin, '    return [...this.#commands.values()].flatMap(({ command, outcome }) => outcome ? [] : [command.taskId]);\n  }\n  follow(command) {', '    return [...this.#commands.values()].flatMap(({ command, outcome }) => outcome ? [] : [command.taskId]);\n  }\n  dshTaskIdForItem(itemId) {\n    for (const { command, outcome } of this.#commands.values()) if (!outcome && command.item.itemId === itemId) return command.taskId;\n    return void 0;\n  }\n  follow(command) {', 'resolve one open background command task')
         plugin = replace(plugin, '  async stopBackgroundWork() {\n    const transport = this.#transport;', `  /** Stop one native task; its task_notification settles the Item. */
   async dshStopNativeTask({ itemId, taskId }) {
@@ -456,6 +467,10 @@ process.exitCode = arguments_[0] === "--codexhost-delegation-cli" ? await runDel
         plugin = replace(plugin, '  resolvedModel: harnessResolvedModelLabelSchema.optional()\n', '  resolvedModel: harnessResolvedModelLabelSchema.optional(),\n  supportsEffort: external_exports.boolean().optional(),\n  supportedEffortLevels: external_exports.array(external_exports.string()).optional(),\n  supportsThinkingOff: external_exports.boolean().optional()\n', 'preserve Claude CLI effort capability fields')
         plugin = replace(plugin, 'supportedThinkingOptionIds: [...CLAUDE_THINKING_OPTION_IDS]', 'supportedThinkingOptionIds: dshClaudeThinkingOptionIds(row)', 'do not advertise unverified Claude effort levels')
         plugin = replace(plugin, '          CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT,', '          CLAUDE_CODE_ENTRYPOINT: SESSION_ENTRYPOINT,\n          CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",', 'disable Claude CLI automatic titles without changing client identity')
+        plugin = replace(plugin, 'var CLIENT_APP = "codexhost-claude-code-adapter/0.0.0";\n', '', 'remove unused codexhost client-app constant')
+        plugin = replace(plugin, 'var SESSION_ENTRYPOINT = "codexhost-sdk";', 'var SESSION_ENTRYPOINT = "sdk-cli";', 'set Claude Code entrypoint to sdk-cli')
+        plugin = replace(plugin, '          CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",\n          CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP\n        }),', '          CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1"\n        }),', 'do not inject CLAUDE_AGENT_SDK_CLIENT_APP into main Claude SDK query')
+        plugin = replace(plugin, '        env: withNodeRuntimeOnPath({\n          ...this.#environment,\n          CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP\n        }),', '        env: withNodeRuntimeOnPath({\n          ...this.#environment\n        }),', 'do not inject CLAUDE_AGENT_SDK_CLIENT_APP into Claude inspector query')
         plugin = replace(plugin, '    return $n("sdk_session_title_generate", async () => (await this.request({ subtype: "generate_session_title", description: e, persist: t?.persist })).response.title);', '    // Main transport never generates titles; DSH uses an isolated title-only child.\n    return null;', 'disable explicit SDK title requests')
         plugin = replace(plugin, 'set IS_SANDBOX=1 for the codexhost Host and restart it', 'set IS_SANDBOX=1 for the dsh-host Host and restart it', 'rebrand Claude root sandbox error to dsh-host')
         plugin = replace(plugin, 'set IS_SANDBOX=1 for the codexhost Host, restart it, and reopen the Session', 'set IS_SANDBOX=1 for the dsh-host Host, restart it, and reopen the Session', 'rebrand Claude session sandbox error to dsh-host')

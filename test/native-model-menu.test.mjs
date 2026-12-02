@@ -141,6 +141,36 @@ test('permission-only changes do not trigger model pending state', async () => {
   directory.dispose()
 })
 
+test('effort-only changes reuse groups reference, keep permissionStore stable, and skip redundant confirmation notifications', async () => {
+  let finish
+  const fullCatalog = {
+    ...catalog,
+    permissionModes: [{ id: 'full-access', label: 'Full access' }],
+    selection: { modelId: 'm1', thinkingOptionId: 'high', permissionModeId: 'full-access' },
+  }
+  const directory = new api.CatalogDirectory({
+    configure: () => new Promise(resolve => { finish = resolve }),
+  }, 's')
+  directory.set({ status: 'ready', catalog: fullCatalog, error: '' })
+  const initialModel = directory.modelStore.getSnapshot()
+  const initialPerm = directory.permissionStore.getSnapshot()
+  let notifications = 0
+  const off = directory.subscribe(() => { notifications++ })
+
+  const write = directory.configure({ thinkingOptionId: 'low' })
+  assert.equal(notifications, 1, 'optimistic effort write emits exactly once')
+  assert.equal(directory.permissionStore.getSnapshot(), initialPerm, 'permissionStore reference stays identical during effort change')
+  assert.equal(directory.modelStore.getSnapshot().groups, initialModel.groups, 'modelStore groups reference stays identical during effort change')
+  assert.equal(directory.modelStore.getSnapshot().current.reasoningEffort, 'low')
+
+  finish({ ok: true, value: { ...fullCatalog, selection: { ...fullCatalog.selection, thinkingOptionId: 'low' } } })
+  await write
+  assert.equal(notifications, 1, 'identical server confirmation does not trigger a second re-render wave')
+  assert.equal(directory.permissionStore.getSnapshot(), initialPerm)
+  off()
+  directory.dispose()
+})
+
 test('the native effort pane renders an inline slider, not a separate footer trigger', () => {
   const footer = source.slice(source.indexOf('function NativeAgentControls('),source.indexOf('// Addressed children'))
   assert.match(footer,/h\(HostModelSelect/)
@@ -154,6 +184,7 @@ test('running external conversations keep model and effort controls enabled whil
     h: (tag, props, ...children) => ({ tag, props, children }),
     AGENT_ICONS: { codex: 'codex-icon' },
     DelegationPicker() {},
+    useState: value => [value, () => {}],
     useRef: value => ({ current: value }),
     useEffect() {},
     useSyncExternalStore: (_subscribe, snapshot) => snapshot(),

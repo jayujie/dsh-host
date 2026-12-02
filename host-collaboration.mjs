@@ -3,6 +3,8 @@ import { createServer } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { nativeModelSource } from './native-tool-projector.mjs'
 import { validateNativeBackgroundCall } from './native-background-bridge.mjs'
+import { resolveAgentModelSelection } from './native-model-selection.mjs'
+import { readHandoffHistoryPage } from './native-agent-handoff.mjs'
 
 export const COLLABORATION_TOOL = 'dsh_collaboration'
 export const COLLABORATION_SCHEMA = Object.freeze({ name: COLLABORATION_TOOL, description: 'Use the current DSH subagent tree and shared task board. Call name="__list__" with arguments={} to discover admitted tool schemas, then call an admitted tool by name. Use DSH collaboration for shared DSH teammates; a separate Host delegation CLI creates an independent dsh-host child.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } }, required: ['name', 'arguments'], additionalProperties: false } })
@@ -42,7 +44,7 @@ export class HostCollaboration {
   async open({ agent, turn, step, signal, onWaitingChange }) {
     if (this.closed) throw new Error('Collaboration bridge is closed')
     signal.throwIfAborted()
-    const toolSet = await this.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal })
+    const toolSet = await this.ctx.tools.resolve({ agent, modelSelection: resolveAgentModelSelection(this.ctx, agent), signal })
     const controller = new AbortController(), activeSignal = AbortSignal.any([signal, controller.signal]), requests = new Map()
     let closed = false, closing, activeWaits = 0
     const notifyWait = onWaitingChange ?? (() => {})
@@ -71,13 +73,23 @@ export class HostCollaboration {
           try {
             activeSignal.throwIfAborted()
             log('request', { arguments: request.arguments ?? {} }); await flush()
-            if (request.name !== '__list__' && ((!background && !allowed(request.name)) || !this.ctx.tools.get(request.name, agent, toolSet))) {
+            const isHandoffHistoryRead = !background && request.name === 'read_handoff_history'
+            if (request.name !== '__list__' && !isHandoffHistoryRead && ((!background && !allowed(request.name)) || !this.ctx.tools.get(request.name, agent, toolSet))) {
               const error = new Error('Tool is not admitted in this Agent/Turn')
               if (background) error.code = 'BACKGROUND_TOOL_UNAVAILABLE'
               throw error
             }
             let output
             if (request.name === '__list__') output = this.bound({ content: [{ type: 'text', text: JSON.stringify({ tools: admitted(), agent: this.ctx.subagents.namesOf(agent), instructions: COLLABORATION_INSTRUCTIONS }) }] })
+            else if (isHandoffHistoryRead) {
+              const args = request.arguments && typeof request.arguments === 'object' ? request.arguments : {}
+              const page = readHandoffHistoryPage(agent.session, {
+                offset: args.offset,
+                limit: args.limit,
+                query: args.query,
+              })
+              output = this.bound({ content: [{ type: 'text', text: JSON.stringify(page) }] })
+            }
             else {
               const source = nativeModelSource(lease.source?.provider, lease.source?.model)
               call = { type: 'tool-call', id: this.helpers.ToolCallId(`hostcollab:${turn}:${request.id}`), name: request.name, arguments: JSON.stringify(request.arguments ?? {}) }

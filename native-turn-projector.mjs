@@ -17,20 +17,29 @@ export class NativeTurnProjector {
   #closed = false
   #usage
   #tools
+  #agentId
+  #priorMeasuredStream = false
 
   constructor({ agent, turn, step, helpers, dispatch, nextRevision, provider, model }) {
     this.source = nativeModelSource(provider, model)
+    this.#agentId = agent.id
     this.#session = agent.session
     this.#helpers = helpers
     this.#dispatch = dispatch
     this.#position = { turn, step }
     this.#nextRevision = nextRevision
-    this.#attemptId = `${agent.id}:dsh-host:${randomUUID()}`
-    this.#accumulator = new helpers.AssistantStreamAccumulator()
-    this.#assembler = new helpers.BlockAssembler()
     this.#tools = new NativeToolProjector(agent.session, helpers, this.#position, provider.split('/').at(-1), this.source)
+    this.#startStream()
+  }
+
+  #startStream() {
+    this.#attemptId = `${this.#agentId}:dsh-host:${randomUUID()}`
+    this.#accumulator = new this.#helpers.AssistantStreamAccumulator()
+    this.#assembler = new this.#helpers.BlockAssembler()
+    this.#blocks = new Map()
+    this.#frameIndex = 0
     this.#dispatch.emit('agent/assistant-stream', { frame: {
-      type: 'start', attemptId: this.#attemptId, revision: this.#nextRevision(), turn, step,
+      type: 'start', attemptId: this.#attemptId, revision: this.#nextRevision(), ...this.#position,
     } })
   }
 
@@ -109,10 +118,41 @@ export class NativeTurnProjector {
     this.#push({ type: 'block-end', index: block.index, block: { type: block.type, text: block.text } })
   }
 
-  // A single completed/batched payload has no observable decode interval.
-  get hasMeasuredStream() {
+  #currentHasMeasuredStream() {
     const blocks = [...this.#blocks.values()].filter(block => block.text.length > 0)
     return blocks.length > 0 && blocks.every(block => block.deltaSamples >= 2 && block.lastDeltaAt > block.firstDeltaAt)
+  }
+
+  // A single completed/batched payload has no observable decode interval.
+  get hasMeasuredStream() {
+    return this.#priorMeasuredStream || this.#currentHasMeasuredStream()
+  }
+
+  /** Commit buffered pre-steer text/reasoning before appending a mid-turn user/message, then open a fresh stream segment. */
+  checkpoint() {
+    if (this.#closed || this.#blocks.size === 0) return false
+    if (this.#currentHasMeasuredStream()) this.#priorMeasuredStream = true
+    for (const block of this.#blocks.values()) this.#endBlock(block)
+    this.#push({ type: 'finish', reason: { kind: 'stop' } })
+    const content = this.#assembler.blocks().map(block =>
+      block?.type === 'text' && typeof block.text === 'string'
+        ? { ...block, text: normalizeFileUriMarkdownLinks(block.text) }
+        : block,
+    )
+    const stream = [...this.#accumulator.snapshot()]
+    const event = content.length > 0
+      ? this.#session.append('assistant/message', {
+        ...this.#position,
+        message: this.#helpers.createAssistantMessage({ content, source: this.source }),
+        stream,
+      }, { surfaceOp: 'append' })
+      : this.#session.append('assistant/attempt', { ...this.#position, stream })
+    this.#dispatch.emit('agent/assistant-stream', { frame: {
+      type: 'end', attemptId: this.#attemptId, revision: this.#nextRevision(), index: this.#frameIndex,
+      outcome: { kind: 'committed', eventType: event.type, seq: event.seq },
+    } })
+    this.#startStream()
+    return true
   }
 
   usage(value) { this.#usage = value }

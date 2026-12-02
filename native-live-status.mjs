@@ -71,7 +71,7 @@ export class NativeLiveStatusTracker {
     this.#now = now
   }
 
-  start(sessionId, { harnessId, phase = 'preparing', label = '正在准备会话…', detail = '' } = {}) {
+  start(sessionId, { harnessId, phase = 'preparing', label = '正在准备会话', detail = '' } = {}) {
     const t = this.#now()
     const record = {
       active: true,
@@ -128,7 +128,7 @@ export class NativeLiveStatusTracker {
         if ((AGY_STARTUP_PHASE_RANK[record.phase] ?? 0) === 0) {
           this.update(sessionId, {
             phase: 'starting',
-            label: `${engine} 已启动，初始化中…`,
+            label: `${engine} 已启动，初始化中`,
             detail: '',
           })
         } else {
@@ -138,7 +138,7 @@ export class NativeLiveStatusTracker {
       }
       this.update(sessionId, {
         phase: 'requesting',
-        label: `${engine} 已接单，等待模型响应…`,
+        label: `${engine} 已接单，等待模型响应`,
         detail: '',
       })
       return
@@ -147,12 +147,12 @@ export class NativeLiveStatusTracker {
     if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
       if (delta.includes('[AGY 重试]') || delta.includes('[AGY 启动前瞬断]')) {
-        const line = delta.trim().split(/\r?\n/)[0].slice(0, 120)
+        const line = delta.trim().split(/\r?\n/)[0].slice(0, 120).replace(/(?:\u2026|\.{3})+$/u, '')
         this.update(sessionId, { phase: 'retrying', label: line, detail: '' })
         return
       }
       if (record.activeTools.size === 0) {
-        this.update(sessionId, { phase: 'thinking', label: '模型思考中…', detail: '' })
+        this.update(sessionId, { phase: 'thinking', label: '模型思考中', detail: '' })
       } else {
         this.touch(sessionId)
       }
@@ -160,7 +160,7 @@ export class NativeLiveStatusTracker {
     }
 
     if (method === 'item/agentMessage/delta') {
-      this.update(sessionId, { phase: 'responding', label: '正在生成回复…', detail: '' })
+      this.update(sessionId, { phase: 'responding', label: '正在生成回复', detail: '' })
       return
     }
 
@@ -173,17 +173,17 @@ export class NativeLiveStatusTracker {
       const item = params.item
       if (!item) { this.touch(sessionId); return }
       if (item.type === 'contextCompaction') {
-        this.update(sessionId, { phase: 'compacting', label: '正在压缩上下文…', detail: '' })
+        this.update(sessionId, { phase: 'compacting', label: '正在压缩上下文', detail: '' })
         return
       }
       if (item.type === 'reasoning') {
         const text = typeof item.text === 'string' ? item.text.trim() : ''
         if (text.includes('[AGY 重试]') || text.includes('[AGY 启动前瞬断]')) {
-          this.update(sessionId, { phase: 'retrying', label: text.split(/\r?\n/)[0].slice(0, 120), detail: '' })
+          this.update(sessionId, { phase: 'retrying', label: text.split(/\r?\n/)[0].slice(0, 120).replace(/(?:\u2026|\.{3})+$/u, ''), detail: '' })
           return
         }
         if (record.activeTools.size === 0) {
-          this.update(sessionId, { phase: 'thinking', label: '模型思考中…', detail: '' })
+          this.update(sessionId, { phase: 'thinking', label: '模型思考中', detail: '' })
         } else {
           this.touch(sessionId)
         }
@@ -191,7 +191,7 @@ export class NativeLiveStatusTracker {
       }
       if (item.type === 'agentMessage') {
         if (typeof item.text === 'string' && item.text.length > 0) {
-          this.update(sessionId, { phase: 'responding', label: '正在生成回复…', detail: '' })
+          this.update(sessionId, { phase: 'responding', label: '正在生成回复', detail: '' })
         } else {
           this.touch(sessionId)
         }
@@ -204,7 +204,7 @@ export class NativeLiveStatusTracker {
         const count = record.activeTools.size
         this.update(sessionId, {
           phase: 'tool',
-          label: count > 1 ? `正在执行 ${name} 等 ${count} 个工具…` : `正在执行工具：${name}`,
+          label: count > 1 ? `正在执行 ${name} 等 ${count} 个工具` : `正在执行工具：${name}`,
           detail: name,
         })
         return
@@ -216,7 +216,7 @@ export class NativeLiveStatusTracker {
       const item = params.item
       if (!item) { this.touch(sessionId); return }
       if (item.type === 'contextCompaction') {
-        this.update(sessionId, { phase: 'requesting', label: '压缩完成，继续处理中…', detail: '' })
+        this.update(sessionId, { phase: 'requesting', label: '压缩完成，继续处理中', detail: '' })
         return
       }
       const id = item.itemId ?? item.id
@@ -227,11 +227,11 @@ export class NativeLiveStatusTracker {
           const first = remaining[0]
           this.update(sessionId, {
             phase: 'tool',
-            label: remaining.length > 1 ? `正在执行 ${first} 等 ${remaining.length} 个工具…` : `正在执行工具：${first}`,
+            label: remaining.length > 1 ? `正在执行 ${first} 等 ${remaining.length} 个工具` : `正在执行工具：${first}`,
             detail: first,
           })
         } else {
-          this.update(sessionId, { phase: 'thinking', label: '工具完成，继续推理中…', detail: '' })
+          this.update(sessionId, { phase: 'thinking', label: '工具完成，继续推理中', detail: '' })
         }
         return
       }

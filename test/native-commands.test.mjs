@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { nativeCommandInput, nativeCommandDescriptor } from '../native-commands.mjs'
+import { nativeCommandInput, nativeCommandDescriptor, parseCodexGoalCommand, formatCodexGoalReply } from '../native-commands.mjs'
 import { NativeSessionDriver, nativeThreadState } from '../native-session-driver.mjs'
 import { apply as preset } from '../native-command-preset.mjs'
 import { patchClaudeCommands } from '../patch-claude-commands.mjs'
@@ -22,7 +22,7 @@ test('descriptor uses only the exact advertised invocation', () => {
 function fixture({ harness = 'claude-code', missing = false, status = 'completed', reject, hold = false } = {}) {
   const events = [], calls = [], listeners = new Set(), queued = [], started = Promise.withResolvers()
   const session = { id: 'command-fixture', header: { cwd: 'D:/fixture' }, snapshotEvents: () => [...events], append(type, data) { const event = { type, data, seq: events.length, ...(type.startsWith('plugin:') ? { ignorable: true } : {}) }; events.push(event); return event } }
-  session.append('plugin:codexhost/configuration', { harnessId: harness, modelId: 'test' })
+  session.append('plugin:dsh-host/configuration', { harnessId: harness, modelId: 'test' })
   const agent = { id: session.id, session, followup: m => queued.push(m), cancel() {} }
   const emit = (method, params) => { for (const fn of listeners) fn({ method, params }) }
   let sequence = 0
@@ -34,6 +34,21 @@ function fixture({ harness = 'claude-code', missing = false, status = 'completed
     if (method === 'thread/read') return { thread: { id: 'thread', status: { type: 'idle' } } }
     if (method === 'codexhost/thread/usage/inspect') return {}
     if (method === 'codexhost/thread/commands/inspect') return { commands: missing ? [] : ['compact', 'goal'].map(name => ({ id: 'native.' + name, invocation: '/' + name, argumentMode: 'text' })) }
+    if (method === 'thread/goal/get') return { goal: null }
+    if (method === 'thread/goal/set') return { goal: { threadId: params.threadId, objective: params.objective ?? 'keep running', status: params.status ?? 'active', createdAt: 1, updatedAt: 2, tokensUsed: 1200, tokenBudget: null, timeUsedSeconds: 15 } }
+    if (method === 'thread/goal/clear') return { cleared: true }
+    if (method === 'thread/compact/start') {
+      if (reject) throw reject
+      const id = 'compact-turn-' + ++sequence
+      started.resolve()
+      if (!hold) queueMicrotask(() => {
+        emit('turn/started', { threadId: 'thread', turn: { id } })
+        emit('item/started', { threadId: 'thread', turnId: id, item: { id: 'cmp-1', type: 'contextCompaction' } })
+        emit('item/completed', { threadId: 'thread', turnId: id, item: { id: 'cmp-1', type: 'contextCompaction', status: 'completed' } })
+        emit('turn/completed', { threadId: 'thread', turn: { id, status } })
+      })
+      return {}
+    }
     if (method === 'codexhost/thread/command/execute' || method === 'turn/start') {
       if (reject) throw reject
       const id = 'turn-' + ++sequence
@@ -45,7 +60,7 @@ function fixture({ harness = 'claude-code', missing = false, status = 'completed
     throw new Error(method)
   } }
   const helpers = { createUserMessage: x => x, createAssistantMessage: x => x, appendPluginRecord: (s, type, data) => s.append(type, data), agentEvents: () => ({ emit() {} }), AssistantStreamAccumulator: class { push(x) { return x } snapshot() { return [] } }, BlockAssembler: class { push() {} blocks() { return [] } } }
-  const ctx = { agentPresets: { presetForSession: () => 'codexhost-' + harness }, sessionPersistence: { async flush() {} }, get() {}, on() {}, effect() {} }
+  const ctx = { agentPresets: { presetForSession: () => 'dsh-host-' + harness }, sessionPersistence: { async flush() {} }, get() {}, on() {}, effect() {} }
   const driver = new NativeSessionDriver(ctx, helpers, { connect: async () => peer, turnTimeoutMs: 1000, cancelTimeoutMs: 100 })
   const payload = (text, turn = 1, signal = new AbortController().signal) => ({ agent, turn, step: 1, signal, messages: [message(text)] })
   return { driver, agent, events, calls, payload, queued, emit, started: started.promise }
@@ -74,10 +89,53 @@ test('missing capability refuses without submission or fallback', async () => {
   try { await assert.rejects(f.driver.run(f.payload('/goal x')), { code: 'HOST_COMMAND_UNSUPPORTED' }); assert.equal(executions(f).length, 0); assert.equal(f.calls.some(c => c.method === 'turn/start'), false); assert.equal(nativeThreadState(f.agent.session).phase, 'ready') }
   finally { await f.driver.dispose() }
 })
-test('Codex cannot execute either unadapted command, including direct plain-text input', async () => {
+test('Codex executes /goal via official thread/goal/* RPCs without starting a model turn', async () => {
+  assert.deepEqual(parseCodexGoalCommand(''), { action: 'get' })
+  assert.deepEqual(parseCodexGoalCommand('clear'), { action: 'clear' })
+  assert.deepEqual(parseCodexGoalCommand('PAUSE'), { action: 'pause' })
+  assert.deepEqual(parseCodexGoalCommand('resume'), { action: 'resume' })
+  assert.deepEqual(parseCodexGoalCommand('所有测试通过'), { action: 'set', objective: '所有测试通过' })
+  assert.match(formatCodexGoalReply('get', { goal: null }), /尚未设置/)
+
   const f = fixture({ harness: 'codex' })
-  try { for (const name of ['compact', 'goal']) { await assert.rejects(f.driver.run(f.payload('/' + name)), { code: 'HOST_COMMAND_UNSUPPORTED' }); assert.throws(() => f.driver.submitCommand(f.agent, name, '', new AbortController().signal), { code: 'HOST_COMMAND_UNSUPPORTED' }) }; assert.equal(f.calls.length, 0); assert.equal(f.queued.length, 0) }
-  finally { await f.driver.dispose() }
+  try {
+    await f.driver.run(f.payload('/goal', 1))
+    await f.driver.run(f.payload('/goal 所有测试通过并输出报告', 2))
+    await f.driver.run(f.payload('/goal pause', 3))
+    await f.driver.run(f.payload('/goal resume', 4))
+    await f.driver.run(f.payload('/goal clear', 5))
+
+    assert.equal(f.calls.some(c => c.method === 'turn/start'), false)
+    assert.equal(f.calls.some(c => c.method === 'codexhost/thread/commands/inspect'), false)
+    assert.deepEqual(f.calls.find(c => c.method === 'thread/goal/get')?.params, { threadId: 'thread' })
+    const setCalls = f.calls.filter(c => c.method === 'thread/goal/set')
+    assert.deepEqual(setCalls.map(c => c.params), [
+      { threadId: 'thread', objective: '所有测试通过并输出报告', status: 'active', origin: 'user' },
+      { threadId: 'thread', status: 'paused', origin: 'user' },
+      { threadId: 'thread', status: 'active', origin: 'user' },
+    ])
+    assert.deepEqual(f.calls.find(c => c.method === 'thread/goal/clear')?.params, { threadId: 'thread', origin: 'user' })
+    assert.equal(nativeThreadState(f.agent.session).phase, 'ready')
+
+    const sub = f.driver.submitCommand(f.agent, 'goal', ' 完成回归', new AbortController().signal)
+    assert.equal(sub.kind, 'success')
+    assert.match(sub.text, /Codex/)
+    assert.equal(f.queued[0].content[0].text, '/goal 完成回归')
+  } finally { await f.driver.dispose() }
+})
+
+test('Codex executes /compact via thread/compact/start and rejects extra arguments', async () => {
+  const f = fixture({ harness: 'codex' })
+  try {
+    await assert.rejects(f.driver.run(f.payload('/compact 保留参数', 1)), { code: 'HOST_COMMAND_INPUT' })
+    assert.equal(f.calls.some(c => c.method === 'thread/compact/start'), false)
+
+    await f.driver.run(f.payload('/compact', 1))
+    assert.deepEqual(f.calls.find(c => c.method === 'thread/compact/start')?.params, { threadId: 'thread' })
+    assert.equal(f.calls.some(c => c.method === 'turn/start'), false)
+    assert.equal(nativeThreadState(f.agent.session).phase, 'ready')
+    assert.ok(f.events.some(e => e.type === 'plugin:dsh-host/compaction' && e.data.mode === 'manual' && e.data.phase === 'completed'))
+  } finally { await f.driver.dispose() }
 })
 test('native failure settles ready; unknown network outcome remains pending and never repeats', async () => {
   const failed = fixture({ status: 'failed' }), unknown = fixture({ reject: new Error('transport lost') })
@@ -114,7 +172,7 @@ test('Claude preset registers both input commands and disposes them', () => {
   assert.deepEqual([...rows.keys()], ['compact', 'goal']); assert.ok([...rows.values()].every(row => row.input && !row.input.attachments))
   for (const dispose of disposers) dispose(); assert.equal(rows.size, 0)
 })
-test('Claude and Antigravity presets mount human commands while Codex does not', async () => {
+test('Codex, Claude, and Antigravity presets all mount human commands', async () => {
   const text = await readFile(new URL('../native-session-driver.mjs', import.meta.url), 'utf8')
   assert.match(text, /NATIVE_COMMAND_ENGINES\.includes\(harness\) \? \[\{ name: new URL\('\.\/native-command-preset\.mjs'/)
   const agy = fixture({ harness: 'antigravity' })

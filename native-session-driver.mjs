@@ -22,9 +22,23 @@ import { HOST_TURN_FAILURE, observedTurnFailure } from './native-turn-failure.mj
 import { isBusyStartRejection, rejectedStartEvidence, inspectRejectedStart } from './rejected-start.mjs'
 import { NativeReplySync, waitForNativeIdle } from './native-replies.mjs'
 import { AutonomousTeamCollaboration } from './autonomous-team-collaboration.mjs'
-import { NATIVE_COMMAND_NAMES, NATIVE_COMMAND_ENGINES, nativeCommandInput, nativeCommandDescriptor } from './native-commands.mjs'
+import { NATIVE_COMMAND_NAMES, NATIVE_COMMAND_ENGINES, nativeCommandInput, nativeCommandDescriptor, parseCodexGoalCommand, formatCodexGoalReply } from './native-commands.mjs'
 import { NativeLiveStatusTracker, createAntigravityStartupLogWatcher, engineDisplayLabel, shouldAcceptAntigravityMilestone } from './native-live-status.mjs'
 import { defaultPresetForLastAgent, isValidLastAgent, readLastAgentSync, writeLastAgent } from './last-agent.mjs'
+import { isMissingModelSelectionError, resolveAgentModelSelection, resolveFallbackModelSelection } from './native-model-selection.mjs'
+import {
+  HANDOFF_RECORD,
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  clampHandoffTokenBudget,
+  isMissingNativeThreadError,
+  latestPendingHandoff,
+  hasDeliveredHandoff,
+  latestOwnedExternalThread,
+  composeAgentHandoff,
+  composeNativeDshHandoffNote,
+  sanitizeMessagesForNativeDsh,
+  readWorkspaceGitSnapshot,
+} from './native-agent-handoff.mjs'
 
 export { EXTERNAL_PRESETS }
 const RECORD = hostRecord('thread')
@@ -35,6 +49,7 @@ const RECORD = hostRecord('thread')
 const DSH_ENVIRONMENT_SOURCES = new Set([
   'runtime-context', 'agent-instructions', 'skill-catalog', 'skill-invocation', 'time-context', 'tool-registry',
 ])
+const NATIVE_STEER_ENGINES = new Set(['codex', 'claude-code', 'antigravity'])
 const externalMessages = messages => messages.filter(message => !DSH_ENVIRONMENT_SOURCES.has(message.source?.kind))
 
 export function nativeThreadState(session) {
@@ -59,6 +74,7 @@ export class NativeSessionDriver {
   #active = new Map()
   #revisions = new WeakMap()
   #configWrites = new WeakMap()
+  #subagentRecoveries = new Map()
   #stopped = false
   #observationOf
   #titlePolicy
@@ -80,6 +96,10 @@ export class NativeSessionDriver {
   #lastAgentPath
   #lastUsedAgent
   #lastAgentWrite = Promise.resolve()
+  #guardedModels = new WeakMap()
+  #guardedModelRefs = new Set()
+  #handoffTokenCap = DEFAULT_HANDOFF_TOKEN_CAP
+  #readWorkspaceStatus = readWorkspaceGitSnapshot
 
   liveStatus(agent) {
     return this.#liveStatus.snapshot(agent?.id)
@@ -111,7 +131,7 @@ export class NativeSessionDriver {
     return entry.promise
   }
 
-  constructor(ctx, helpers, { connect = connectNativeHost, turnTimeoutMs = 600_000, cancelTimeoutMs = 10_000, observationOf = () => undefined, titlePolicy = { enabled: false }, nativeInteractionApprovals = false, hostConfig = {}, lastAgentPath, readCompactionSummary = readNativeCompactionSummary, syncNativeAgentTitle: syncNativeTitle = syncNativeAgentTitle } = {}) {
+  constructor(ctx, helpers, { connect = connectNativeHost, turnTimeoutMs = 600_000, cancelTimeoutMs = 10_000, observationOf = () => undefined, titlePolicy = { enabled: false }, nativeInteractionApprovals = false, hostConfig = {}, lastAgentPath, readCompactionSummary = readNativeCompactionSummary, syncNativeAgentTitle: syncNativeTitle = syncNativeAgentTitle, handoffTokenCap = DEFAULT_HANDOFF_TOKEN_CAP, readWorkspaceStatus = readWorkspaceGitSnapshot } = {}) {
     this.#ctx = ctx
     this.#helpers = helpers
     this.#connect = connect
@@ -125,6 +145,8 @@ export class NativeSessionDriver {
     this.#lastUsedAgent = lastAgentPath ? readLastAgentSync(lastAgentPath) : undefined
     this.#readCompactionSummary = readCompactionSummary
     this.#syncNativeAgentTitle = syncNativeTitle
+    this.#handoffTokenCap = clampHandoffTokenBudget(handoffTokenCap)
+    this.#readWorkspaceStatus = readWorkspaceStatus
     this.#background = new NativeBackgroundJobs(ctx)
     if (ctx.agents?.list) this.#replies = new NativeReplySync(ctx, helpers, {
       connect: () => this.#connection(), owner: agent => this.owner(agent),
@@ -192,6 +214,7 @@ export class NativeSessionDriver {
     try { return await agent.runMaintenance(async () => {
       admitted = true
       const mapping = this.#recoveryState(agent)
+      if (latestPendingHandoff(agent.session, 'claude-code')) throw new Error('Claude 会话已安排重建，暂不执行保活')
       if (!mapping || mapping.phase !== 'ready' || this.#active.has(agent.id)) throw new Error('Claude 会话忙碌或结果尚未确认')
       // A detached DSH job does not make an idle conversation busy. Keepalive
       // forks without persisting or executing tools; runMaintenance serializes
@@ -241,23 +264,87 @@ export class NativeSessionDriver {
     return agent.session.snapshotEvents().findLast(event => isHostRecord(event.type, 'configuration') && event.ignorable === true && event.data.harnessId === harnessId)?.data ?? {}
   }
 
+  async #applyAgentPreset(agent, preset, started) {
+    if (started && typeof this.#ctx.agentPresets.recompose === 'function' && agent.ctx !== undefined) {
+      const bound = await this.#ctx.agentPresets.recompose(agent.ctx, preset)
+      const committed = bound?.id ?? preset
+      agent.session.append('agent-preset/selected', { agentPreset: committed })
+      return committed
+    }
+    return await this.#ctx.agentPresets.select(agent, preset)
+  }
+
   async selectAgent(agent, agentId) {
     return agent.runMaintenance(async () => {
       const boundary = this.#ctx.agents.turnBoundaryOf(agent.session)
-      if (boundary.lastTurn !== 0 || boundary.openTurnStartSeq !== null) throw new HostConnectionError('HOST_AGENT_LOCKED', 'The Agent cannot be changed after the first Turn')
+      if (boundary.openTurnStartSeq !== null || this.#active.has(agent.id)) {
+        throw new HostConnectionError('HOST_AGENT_BUSY', 'Cannot switch Agent while a Turn is running')
+      }
+      const started = boundary.lastTurn !== 0
+      if (started && agent.session.header?.origin === 'subagent') {
+        throw new HostConnectionError('HOST_AGENT_LOCKED', 'Subagent sessions cannot switch Agents after the first Turn')
+      }
+      const currentOwner = this.owner(agent)
+      const currentAgentId = currentOwner ?? 'deepseek-harness'
       let preset
       if (agentId === 'deepseek-harness') {
         preset = agent.session.snapshotEvents().findLast(event => isHostRecord(event.type, 'original-preset') && event.ignorable === true)?.data.preset ?? this.#ctx.agentPresets.defaultId
       } else {
         if (!EXTERNAL_ENGINE_IDS.includes(agentId)) throw new HostConnectionError('HOST_AGENT_INVALID', 'Unsupported Agent')
         preset = presetForEngine(agentId)
-        const current = this.#ctx.agentPresets.presetForSession(agent.session)
-        if (current && EXTERNAL_PRESETS[current] === undefined) this.#helpers.appendPluginRecord(agent.session, hostRecord('original-preset'), { preset: current })
       }
-      await this.#ctx.agentPresets.select(agent, preset)
+      if (agentId === currentAgentId) {
+        return this.#ctx.agentPresets.presetForSession(agent.session) ?? preset
+      }
+      const currentThread = latestOwnedExternalThread(agent.session)
+      if (started && currentOwner && currentThread?.harnessId === currentOwner) {
+        const retryUnsent = currentThread.phase === 'creating' && currentThread.notDispatched === true
+        if ((currentThread.phase === 'creating' && !retryUnsent) || currentThread.phase === 'submitted') {
+          throw new HostConnectionError('HOST_OUTCOME_UNKNOWN', 'The previous DSH Host operation has an unconfirmed outcome. Use the outcome check before switching Agents.')
+        }
+      }
+      if (agentId !== 'deepseek-harness') {
+        const current = this.#ctx.agentPresets.presetForSession(agent.session)
+        if (current && EXTERNAL_PRESETS[current] === undefined) {
+          this.#helpers.appendPluginRecord(agent.session, hostRecord('original-preset'), { preset: current })
+        }
+      }
+      const committedPreset = await this.#applyAgentPreset(agent, preset, started)
+      if (started) {
+        this.#replies?.untrack?.(agent)
+        const existingPending = latestPendingHandoff(agent.session)
+        const effectiveFromAgent = existingPending?.fromAgent ?? currentAgentId
+        const effectiveFromThreadId = existingPending?.fromThreadId ?? (currentOwner && currentThread?.harnessId === currentOwner ? currentThread.threadId : undefined)
+        const events = agent.session.snapshotEvents?.() ?? []
+        const switchSeq = events.length > 0 && Number.isSafeInteger(events.at(-1)?.seq) ? events.at(-1).seq : events.length
+        if (existingPending) {
+          const { seq: _seq, ...pendingData } = existingPending
+          this.#helpers.appendPluginRecord(agent.session, HANDOFF_RECORD, {
+            ...pendingData,
+            phase: 'cancelled',
+            cancelledAt: Date.now(),
+          })
+        }
+        if (effectiveFromAgent !== agentId) {
+          this.#helpers.appendPluginRecord(agent.session, HANDOFF_RECORD, {
+            version: 1,
+            handoffId: randomUUID(),
+            phase: 'pending',
+            reason: 'agent-switch',
+            fromAgent: effectiveFromAgent,
+            toAgent: agentId,
+            ...(effectiveFromThreadId ? { fromThreadId: effectiveFromThreadId } : {}),
+            switchSeq,
+            switchedAt: Date.now(),
+          })
+        } else if (agentId !== 'deepseek-harness') {
+          // Switched back to the original external engine before sending any turn: resume tracking its thread.
+          this.#replies?.track?.(agent)
+        }
+      }
       await this.#ctx.sessionPersistence.flush()
       this.#rememberLastAgent(agentId)
-      return preset
+      return committedPreset
     })
   }
 
@@ -344,53 +431,279 @@ export class NativeSessionDriver {
     return { targets }
   }
 
-  #recoveryState(agent) {
+  #presetOfSession(session) {
+    const selected = session?.snapshotEvents?.()?.findLast?.(event => event?.type === 'agent-preset/selected')
+    return selected?.data?.agentPreset ?? session?.header?.agentPreset
+  }
+
+  #ownerOf(agent, cold = false) {
+    if (!cold) return this.owner(agent)
+    const preset = this.#presetOfSession(agent.session) ?? this.#ctx.agentPresets?.presetForSession?.(agent.session)
+    return EXTERNAL_PRESETS[preset]
+  }
+
+  #recoveryState(agent, { cold = false } = {}) {
     if (!this.available()) throw new HostConnectionError('HOST_DRIVER_UNLOADED', 'DSH Host session driver is unavailable')
     const state = nativeThreadState(agent.session)
-    if (!this.owner(agent) || (state && state.harnessId !== this.owner(agent))) throw new HostConnectionError('HOST_OWNER_CONFLICT', 'Recovery requires this conversation’s external Agent')
-    if (state && ((state.sessionId !== undefined && state.sessionId !== agent.id) || (agent.session.header.parentSession !== undefined && state.sessionId !== agent.id))) throw new HostConnectionError('HOST_FORK_PENDING', 'A DSH fork cannot reconcile its parent Host Thread')
+    const owner = this.#ownerOf(agent, cold)
+    if (!owner) throw new HostConnectionError('HOST_OWNER_CONFLICT', 'Recovery requires this conversation’s external Agent')
+    if (state && state.harnessId !== owner) {
+      if (latestPendingHandoff(agent.session, owner)) return undefined
+      throw new HostConnectionError('HOST_OWNER_CONFLICT', 'Recovery requires this conversation’s external Agent')
+    }
+    if (state && ((state.sessionId !== undefined && state.sessionId !== agent.id) || (agent.session.header?.parentSession !== undefined && state.sessionId !== agent.id))) throw new HostConnectionError('HOST_FORK_PENDING', 'A DSH fork cannot reconcile its parent Host Thread')
     return state
+  }
+
+  async #readColdSubagentSession(sessionId) {
+    const persistence = this.#ctx.sessionPersistence
+    if (typeof persistence?.open !== 'function') throw new HostConnectionError('HOST_SESSION_UNAVAILABLE', 'Persisted session storage is unavailable')
+    const stat = typeof persistence.stat === 'function' ? await persistence.stat(sessionId) : undefined
+    if (typeof persistence.stat === 'function' && !stat) throw new HostConnectionError('HOST_SESSION_NOT_FOUND', 'Subagent session was not found')
+    const handle = await persistence.open(sessionId, 'read')
+    try {
+      const events = []
+      for (let offset = 0; ; offset += 512) {
+        const page = await handle.read(offset, 512)
+        const batch = page?.events ?? []
+        events.push(...batch)
+        if (batch.length < 512) break
+      }
+      const header = handle.header ?? stat?.header ?? { id: sessionId }
+      if (header?.origin !== 'subagent') throw new HostConnectionError('HOST_SUBAGENT_REQUIRED', 'Subagent recovery requires a subagent Session')
+      return {
+        id: sessionId,
+        session: {
+          id: sessionId,
+          header,
+          snapshotEvents: () => events,
+        },
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  async #inspectRecoveryInternal(agent, { cold = false, recheckState } = {}) {
+    const state = this.#recoveryState(agent, { cold })
+    if (this.#active.has(agent.id)) return { result: { status: 'running', reason: 'local-active' } }
+    if (!state || state.phase === 'ready') return { result: { status: 'clear', reason: 'no-pending' } }
+    if (state.phase === 'creating' && state.notDispatched === true) return { result: { status: 'clear', reason: 'not-sent' } }
+    if (state.phase !== 'submitted' || typeof state.threadId !== 'string' || !state.threadId) return { result: { status: 'blocked', reason: 'identity-missing' } }
+    const expected = createHash('sha256').update(JSON.stringify(state)).digest('hex')
+    const peer = await this.#connection()
+    const inspect = async () => (await peer.request('thread/read', { threadId: state.threadId, includeTurns: false }, { timeoutMs: 15000 })).thread
+    let before
+    try {
+      before = await inspect()
+    } catch (error) {
+      if (!isMissingNativeThreadError(error)) throw error
+      const latestState = recheckState ? await recheckState() : this.#recoveryState(agent, { cold })
+      if (this.#active.has(agent.id) || JSON.stringify(latestState) !== JSON.stringify(state)) throw new HostConnectionError('HOST_RECOVERY_STALE', 'Conversation changed while checking; check again')
+      return {
+        result: {
+          status: 'recoverable',
+          reason: 'thread-missing',
+          expected,
+        },
+      }
+    }
+    if (before?.id !== state.threadId) throw new HostConnectionError('HOST_RECOVERY_MISMATCH', 'Host returned a different Thread')
+    if (before.status?.type === 'active') return { result: { status: 'running', reason: 'remote-active' } }
+    if (before.status?.type !== 'idle') return { result: { status: 'blocked', reason: 'status-unknown' } }
+    // Newest Turn only, for legacy and paginated Threads alike: a full legacy history
+    // read (9.5 MB for a long Claude Session) is not needed to compare one Turn identity.
+    const page = await peer.request('thread/turns/list', { threadId: state.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' }, { timeoutMs: 15000 })
+    if (!Array.isArray(page.data)) return { result: { status: 'blocked', reason: 'turn-missing' } }
+    const latest = page.data.length > 0 ? page.data[0] : undefined
+    if (latest?.status === 'inProgress') return { result: { status: 'running', reason: 'remote-active' } }
+    if (latest && !['completed', 'failed', 'interrupted'].includes(latest.status)) return { result: { status: 'blocked', reason: 'status-unknown' } }
+    const after = await inspect()
+    if (after?.id !== before.id || after.status?.type !== 'idle' || after.updatedAt !== before.updatedAt) return { result: { status: 'blocked', reason: 'history-changed' } }
+    const latestState = recheckState ? await recheckState() : this.#recoveryState(agent, { cold })
+    if (this.#active.has(agent.id) || JSON.stringify(latestState) !== JSON.stringify(state)) throw new HostConnectionError('HOST_RECOVERY_STALE', 'Conversation changed while checking; check again')
+    const exactMatch = typeof state.hostTurnId === 'string' && state.hostTurnId !== '' && latest && latest.id === state.hostTurnId
+    return {
+      remoteTurnId: typeof latest?.id === 'string' && latest.id !== '' ? latest.id : undefined,
+      result: {
+        status: 'recoverable',
+        reason: exactMatch ? 'terminal-confirmed' : 'remote-idle-sync',
+        expected,
+        ...(latest ? { outcome: latest.status } : {}),
+      },
+    }
+  }
+
+  async #inspectRecovery(agent, options = {}) {
+    return (await this.#inspectRecoveryInternal(agent, options)).result
   }
 
   /** Read-only outcome check. No resume, interrupt, model call or replay. */
   async recovery(agent) {
-    const state = this.#recoveryState(agent)
-    if (this.#active.has(agent.id)) return { status: 'running', reason: 'local-active' }
-    if (!state || state.phase === 'ready') return { status: 'clear', reason: 'no-pending' }
-    if (state.phase === 'creating' && state.notDispatched === true) return { status: 'clear', reason: 'not-sent' }
-    if (state.phase !== 'submitted' || typeof state.hostTurnId !== 'string' || !state.hostTurnId) return { status: 'blocked', reason: 'identity-missing' }
-    const expected = createHash('sha256').update(JSON.stringify(state)).digest('hex')
-    const peer = await this.#connection()
-    const inspect = async () => (await peer.request('thread/read', { threadId: state.threadId, includeTurns: false }, { timeoutMs: 15000 })).thread
-    const before = await inspect()
-    if (before?.id !== state.threadId) throw new HostConnectionError('HOST_RECOVERY_MISMATCH', 'Host returned a different Thread')
-    if (before.status?.type === 'active') return { status: 'running', reason: 'remote-active' }
-    if (before.status?.type !== 'idle') return { status: 'blocked', reason: 'status-unknown' }
-    // Newest Turn only, for legacy and paginated Threads alike: a full legacy history
-    // read (9.5 MB for a long Claude Session) is not needed to compare one Turn identity.
-    const page = await peer.request('thread/turns/list', { threadId: state.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' }, { timeoutMs: 15000 })
-    if (!Array.isArray(page.data) || page.data.length !== 1) return { status: 'blocked', reason: 'turn-missing' }
-    const latest = page.data[0]
-    if (!latest || latest.id !== state.hostTurnId) return { status: 'blocked', reason: 'turn-missing' }
-    if (latest.status === 'inProgress') return { status: 'running', reason: 'remote-active' }
-    if (!['completed', 'failed', 'interrupted'].includes(latest.status)) return { status: 'blocked', reason: 'status-unknown' }
-    const after = await inspect()
-    if (after?.id !== before.id || after.status?.type !== 'idle' || after.updatedAt !== before.updatedAt) return { status: 'blocked', reason: 'history-changed' }
-    if (this.#active.has(agent.id) || JSON.stringify(this.#recoveryState(agent)) !== JSON.stringify(state)) throw new HostConnectionError('HOST_RECOVERY_STALE', 'Conversation changed while checking; check again')
-    return { status: 'recoverable', reason: 'terminal-confirmed', expected, outcome: latest.status }
+    return this.#inspectRecovery(agent)
+  }
+
+  /** Read-only outcome check for a live or persisted subagent Session. */
+  async subagentRecovery(sessionId) {
+    if (!this.available()) throw new HostConnectionError('HOST_DRIVER_UNLOADED', 'DSH Host session driver is unavailable')
+    const live = this.#ctx.agents?.get?.(sessionId)
+    if (live) {
+      if (live.session?.header?.origin !== 'subagent') throw new HostConnectionError('HOST_SUBAGENT_REQUIRED', 'Subagent recovery requires a subagent Session')
+      return this.recovery(live)
+    }
+    if (this.#active.has(sessionId)) return { status: 'running', reason: 'local-active' }
+    const coldAgent = await this.#readColdSubagentSession(sessionId)
+    return this.#inspectRecovery(coldAgent, {
+      cold: true,
+      recheckState: async () => {
+        const nowLive = this.#ctx.agents?.get?.(sessionId)
+        if (nowLive) return this.#recoveryState(nowLive)
+        const reread = await this.#readColdSubagentSession(sessionId)
+        return this.#recoveryState(reread, { cold: true })
+      },
+    })
   }
 
   /** Commit only an explicitly acknowledged, freshly rechecked terminal outcome. */
   async reconcile(agent, confirmation) {
     if (confirmation?.acknowledgeStopped !== true || !/^[a-f0-9]{64}$/.test(confirmation.expected ?? '')) throw new HostConnectionError('HOST_RECOVERY_CONFIRMATION', 'Stop the source client and explicitly acknowledge recovery')
     return agent.runMaintenance(async () => {
-      const result = await this.recovery(agent)
+      const { result, remoteTurnId } = await this.#inspectRecoveryInternal(agent)
       if (result.status !== 'recoverable' || result.expected !== confirmation.expected) throw new HostConnectionError('HOST_RECOVERY_STALE', 'Outcome is not confirmed or the conversation changed; check again')
       const state = this.#recoveryState(agent)
-      this.#helpers.appendPluginRecord(agent.session, hostRecord('reconciled'), { version: 1, threadId: state.threadId, hostTurnId: state.hostTurnId, outcome: result.outcome, checkedAt: Date.now(), historyReplayed: false })
-      const { hostTurnId, localTurn, ...ready } = state
-      await this.#save(agent.session, { ...ready, phase: 'ready', lastHostTurnId: hostTurnId })
-      return { status: 'recovered', reason: 'unlocked', outcome: result.outcome }
+      const resolvedTurnId = remoteTurnId ?? (result.reason === 'terminal-confirmed' ? state.hostTurnId : undefined)
+      this.#helpers.appendPluginRecord(agent.session, hostRecord('reconciled'), {
+        version: 1,
+        threadId: state.threadId,
+        ...(state.hostTurnId ? { hostTurnId: state.hostTurnId } : {}),
+        ...(resolvedTurnId ? { remoteTurnId: resolvedTurnId } : {}),
+        ...(result.outcome ? { outcome: result.outcome } : {}),
+        reason: result.reason,
+        checkedAt: Date.now(),
+        historyReplayed: false,
+      })
+      const { hostTurnId, localTurn, lastHostTurnId, ...ready } = state
+      await this.#save(agent.session, {
+        ...ready,
+        phase: 'ready',
+        ...(resolvedTurnId ? { lastHostTurnId: resolvedTurnId } : {}),
+      })
+      if (result.reason === 'thread-missing') {
+        this.#replies?.untrack?.(agent)
+        const events = agent.session.snapshotEvents?.() ?? []
+        const switchSeq = events.length > 0 && Number.isSafeInteger(events.at(-1)?.seq) ? events.at(-1).seq : events.length
+        this.#helpers.appendPluginRecord(agent.session, HANDOFF_RECORD, {
+          version: 1,
+          handoffId: randomUUID(),
+          phase: 'pending',
+          reason: 'thread-missing',
+          fromAgent: state.harnessId,
+          toAgent: state.harnessId,
+          fromThreadId: state.threadId,
+          switchSeq,
+          switchedAt: Date.now(),
+        })
+        await this.#ctx.sessionPersistence?.flush?.()
+      } else if (this.#replies?.syncAgent) {
+        try {
+          const tracked = this.#replies.states?.get?.(agent.id)
+          if (tracked) tracked.dirty = true
+          await this.#replies.syncAgent(agent)
+        } catch (error) {
+          this.#ctx.logger?.warn(`Recovery reply sync unavailable: ${error.code ?? error.name}`)
+        }
+      }
+      return { status: 'recovered', reason: 'unlocked', ...(result.outcome ? { outcome: result.outcome } : {}) }
+    })
+  }
+
+  /** Explicitly schedule a same-engine Portable Restart (fresh native thread with recomposed context). */
+  async restartThread(agent) {
+    if (!this.available()) throw new HostConnectionError('HOST_DRIVER_UNLOADED', 'DSH Host session driver is unavailable')
+    return agent.runMaintenance(async () => {
+      const owner = this.owner(agent)
+      if (!owner) throw new HostConnectionError('HOST_OWNER_CONFLICT', 'Restarting a native thread requires an external Agent')
+      if (agent.session.header?.origin === 'subagent') throw new HostConnectionError('HOST_AGENT_LOCKED', 'Subagent sessions cannot manually restart native threads')
+      const boundary = this.#ctx.agents?.turnBoundaryOf?.(agent.session)
+      if (boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined || this.#active.has(agent.id)) {
+        throw new HostConnectionError('HOST_AGENT_BUSY', 'Cannot restart the native thread while a Turn is running')
+      }
+      const state = this.#recoveryState(agent)
+      const retryUnsent = state?.phase === 'creating' && state.notDispatched === true
+      if ((state?.phase === 'creating' && !retryUnsent) || state?.phase === 'submitted') {
+        throw new HostConnectionError('HOST_OUTCOME_UNKNOWN', 'The previous DSH Host operation has an unconfirmed outcome. Use the outcome check first.')
+      }
+      const existingPending = latestPendingHandoff(agent.session)
+      if (existingPending?.toAgent === owner && existingPending.fromAgent === owner && existingPending.reason === 'manual-restart') {
+        return { status: 'scheduled', agentId: owner }
+      }
+      this.#replies?.untrack?.(agent)
+      if (existingPending) {
+        const { seq: _seq, ...pendingData } = existingPending
+        this.#helpers.appendPluginRecord(agent.session, HANDOFF_RECORD, {
+          ...pendingData,
+          phase: 'cancelled',
+          cancelledAt: Date.now(),
+        })
+      }
+      const events = agent.session.snapshotEvents?.() ?? []
+      const switchSeq = events.length > 0 && Number.isSafeInteger(events.at(-1)?.seq) ? events.at(-1).seq : events.length
+      this.#helpers.appendPluginRecord(agent.session, HANDOFF_RECORD, {
+        version: 1,
+        handoffId: randomUUID(),
+        phase: 'pending',
+        reason: 'manual-restart',
+        fromAgent: existingPending?.fromAgent ?? owner,
+        toAgent: owner,
+        ...(state?.threadId ? { fromThreadId: state.threadId } : existingPending?.fromThreadId ? { fromThreadId: existingPending.fromThreadId } : {}),
+        switchSeq,
+        switchedAt: Date.now(),
+      })
+      await this.#ctx.sessionPersistence?.flush?.()
+      return { status: 'scheduled', agentId: owner }
+    })
+  }
+
+  #serializeSubagentRecovery(sessionId, task) {
+    const previous = this.#subagentRecoveries.get(sessionId) ?? Promise.resolve()
+    const current = previous.then(task)
+    const cleanup = current.then(() => undefined, () => undefined).then(() => {
+      if (this.#subagentRecoveries.get(sessionId) === cleanup) this.#subagentRecoveries.delete(sessionId)
+    })
+    this.#subagentRecoveries.set(sessionId, cleanup)
+    return current
+  }
+
+  /** Commit an explicitly acknowledged terminal outcome for a live or persisted subagent Session. */
+  async subagentReconcile(sessionId, confirmation) {
+    if (!this.available()) throw new HostConnectionError('HOST_DRIVER_UNLOADED', 'DSH Host session driver is unavailable')
+    if (confirmation?.acknowledgeStopped !== true || !/^[a-f0-9]{64}$/.test(confirmation.expected ?? '')) throw new HostConnectionError('HOST_RECOVERY_CONFIRMATION', 'Stop the source client and explicitly acknowledge recovery')
+    return this.#serializeSubagentRecovery(sessionId, async () => {
+      const live = this.#ctx.agents?.get?.(sessionId)
+      if (live) {
+        if (live.session?.header?.origin !== 'subagent') throw new HostConnectionError('HOST_SUBAGENT_REQUIRED', 'Subagent recovery requires a subagent Session')
+        return this.reconcile(live, confirmation)
+      }
+      // Pre-verify read-only before resuming a cold subagent so stale/blocked confirmations never load it.
+      const precheck = await this.subagentRecovery(sessionId)
+      if (precheck.status !== 'recoverable' || precheck.expected !== confirmation.expected) throw new HostConnectionError('HOST_RECOVERY_STALE', 'Outcome is not confirmed or the conversation changed; check again')
+      if (typeof this.#ctx.agents?.resume !== 'function') throw new HostConnectionError('HOST_SESSION_UNAVAILABLE', 'Subagent session cannot be resumed for recovery')
+      const coldAgent = await this.#readColdSubagentSession(sessionId)
+      const presetId = this.#presetOfSession(coldAgent.session)
+      if (!EXTERNAL_PRESETS[presetId]) throw new HostConnectionError('HOST_OWNER_CONFLICT', 'Recovery requires this conversation’s external Agent')
+      const handle = await this.#ctx.agents.resume({
+        resumeSessionId: sessionId,
+        setup: async agentCtx => {
+          if (typeof this.#ctx.agentPresets?.mount === 'function') await this.#ctx.agentPresets.mount(agentCtx, presetId)
+        },
+      })
+      try {
+        if (handle.agent.session?.header?.origin !== 'subagent') throw new HostConnectionError('HOST_SUBAGENT_REQUIRED', 'Subagent recovery requires a subagent Session')
+        return await this.reconcile(handle.agent, confirmation)
+      } finally {
+        this.#replies?.untrack?.(handle.agent)
+        await handle.dispose()
+      }
     })
   }
 
@@ -441,10 +754,81 @@ export class NativeSessionDriver {
     if (this.#stepBoundary(payload) !== undefined) throw new HostConnectionError('HOST_STEP_ALREADY_STARTED', 'This Host step has already started; refusing to repeat its request')
   }
 
+  #guardExternalModel(agent) {
+    if (this.#stopped || !agent?.model || typeof agent.model.current !== 'function') return
+    if (this.#guardedModels.has(agent.model)) return
+    const target = agent.model
+    const hadOwn = Object.prototype.hasOwnProperty.call(target, 'current')
+    const original = target.current
+    const driver = this
+    const wrapped = function current(...args) {
+      try {
+        return original.apply(this, args)
+      } catch (error) {
+        const harnessId = driver.#stopped || !agent?.session ? undefined : driver.owner(agent)
+        if (!harnessId || !isMissingModelSelectionError(error)) throw error
+        return resolveFallbackModelSelection(driver.#ctx, agent, harnessId)
+      }
+    }
+    try {
+      target.current = wrapped
+      this.#guardedModels.set(target, { hadOwn, original, wrapped })
+      if (this.#guardedModelRefs.size > 64) {
+        for (const ref of this.#guardedModelRefs) {
+          if (ref.deref() === undefined) this.#guardedModelRefs.delete(ref)
+        }
+      }
+      this.#guardedModelRefs.add(new WeakRef(target))
+    } catch {}
+  }
+
+  #restoreGuardedModels() {
+    for (const ref of this.#guardedModelRefs) {
+      const target = ref.deref()
+      if (!target) continue
+      const record = this.#guardedModels.get(target)
+      if (!record || target.current !== record.wrapped) continue
+      try {
+        if (record.hadOwn) target.current = record.original
+        else delete target.current
+      } catch {}
+      this.#guardedModels.delete(target)
+    }
+    this.#guardedModelRefs.clear()
+  }
+
   install() {
     this.#replies?.install()
+    for (const agent of this.#ctx.agents?.list?.() ?? []) this.#guardExternalModel(agent)
     this.#ctx.on('agent/pre-step', async (payload, next) => {
-      if (!this.owner(payload.agent)) return next()
+      if (!this.owner(payload.agent)) {
+        const pendingNative = latestPendingHandoff(payload.agent.session, 'deepseek-harness')
+        const decision = await next()
+        if (!pendingNative || decision?.kind !== 'enter' || !Array.isArray(decision.messages) || decision.messages.length === 0) return decision
+        const beforeSeq = (payload.agent.session.snapshotEvents?.()?.at?.(-1)?.seq ?? -1) + 1
+        const workspaceStatus = await this.#readWorkspaceStatus(payload.agent.session.header?.cwd)
+        const note = composeNativeDshHandoffNote(payload.agent.session, {
+          fromAgent: pendingNative.fromAgent,
+          cwd: payload.agent.session.header?.cwd,
+          workspaceStatus,
+          beforeSeq,
+        })
+        const handoffMessage = this.#helpers.createUserMessage({
+          content: [{ type: 'text', text: note.text }],
+          source: { kind: 'dsh-host-handoff' },
+        })
+        const { seq: _seq, ...pendingData } = pendingNative
+        this.#helpers.appendPluginRecord(payload.agent.session, HANDOFF_RECORD, {
+          ...pendingData,
+          phase: 'delivered',
+          localTurn: payload.turn,
+          deliveredAt: Date.now(),
+          stats: note.stats,
+        })
+        await this.#ctx.sessionPersistence?.flush?.()
+        return { ...decision, messages: [handoffMessage, ...decision.messages] }
+      }
+      this.#guardExternalModel(payload.agent)
       this.#assertStepAvailable(payload)
       const decision = await next()
       if (decision.kind === 'reject') return decision
@@ -457,6 +841,25 @@ export class NativeSessionDriver {
       await this.run({ ...payload, messages })
       return { kind: 'enter', messages: [] }
     }, { prepend: true })
+    // Sanitize foreign external-engine tool-call/result history when native DSH runs after a cross-agent switch.
+    // dsh-llm's waterfall terminal closes over its initial options object, so re-dispatch via ctx.llm.stream(nextOptions).
+    const sanitizedRequests = new WeakSet()
+    this.#ctx.on('llm/stream', (options, next) => {
+      if (this.#stopped || !options || sanitizedRequests.has(options) || options.purpose === 'session-title' || !Array.isArray(options.messages)) return next()
+      const agent = options.sessionId ? this.#ctx.agents?.get?.(options.sessionId) : this.#ctx.agents?.currentInitiator?.()
+      if (!agent || this.owner(agent)) return next()
+      if (!hasDeliveredHandoff(agent.session) && !latestPendingHandoff(agent.session, 'deepseek-harness')) return next()
+      const sanitized = sanitizeMessagesForNativeDsh(options.messages, options.tools, this.#helpers)
+      if (sanitized === options.messages) return next()
+      const nextOptions = { ...options, messages: sanitized }
+      if (typeof this.#helpers.isAgentLoopRequest === 'function' && this.#helpers.isAgentLoopRequest(options) && typeof this.#helpers.markAgentLoopRequest === 'function') {
+        this.#helpers.markAgentLoopRequest(nextOptions)
+      }
+      sanitizedRequests.add(nextOptions)
+      const llm = this.#ctx.get?.('llm') ?? this.#ctx.llm
+      if (typeof llm?.stream === 'function') return llm.stream(nextOptions)
+      return next(nextOptions)
+    })
     this.#ctx.on('agent/status', ({ agent, status }) => {
       if (status !== 'idle' || this.#stopped || this.owner(agent) === undefined) return
       // A zero-model Turn returns before the default loop's queue drain.
@@ -486,24 +889,34 @@ export class NativeSessionDriver {
       } catch {}
     })
     // Trigger automatic title generation as soon as a human prompt enters the inbox
-    // (including mid-turn follow-ups queued while the Agent is still running).
+    // (for sessions that already have at least one committed human user/message; first-turn
+    // prompts wait until user/message is appended in run() so messageSeqs stays V4-valid).
+    // Also notify active Codex / Claude Code / Antigravity turns when a human steer arrives in next-step.
     this.#ctx.on('session/event', (session, event) => {
-      if (this.#stopped || !this.#titlePolicy?.enabled || event?.type !== 'agent/inbox/spliced') return
+      if (this.#stopped || event?.type !== 'agent/inbox/spliced') return
       const inserted = event.data?.inserted
       if (!Array.isArray(inserted) || inserted.length === 0) return
+      if (event.data?.target === 'next-step' && inserted.some(message => message?.source?.kind === 'user')) {
+        this.#active.get(session.id)?.requestSteer?.()
+      }
+      if (!this.#titlePolicy?.enabled) return
+      const hasCommittedHumanMessage = (session.snapshotEvents?.() ?? []).some(
+        ev => ev?.type === 'user/message' && ev.data?.source?.kind === 'user',
+      )
+      if (!hasCommittedHumanMessage) return
       const agent = this.#ctx.agents?.get?.(session.id) ?? { id: session.id, session }
       const harnessId = this.owner(agent)
       if (!harnessId || (harnessId === 'claude-code' && this.#titlePolicy.nativeClaude?.enabled)) return
       const { texts, key } = extractUserMessageTexts(inserted)
       if (texts.length === 0) return
       const state = nativeThreadState(session)
-      const baseSeq = Number.isSafeInteger(event.seq) && event.seq >= 0 ? event.seq : 0
       this.#scheduleExternalTitle(this.#peer ?? null, agent, state ? { ...state, harnessId } : { harnessId }, {
-        extraMessages: texts.map(text => ({ seq: baseSeq, text })),
+        extraMessages: texts.map(text => ({ text })),
         triggerKey: key,
       })
     })
     this.#ctx.on('agent/created', async payload => {
+      this.#guardExternalModel(payload?.agent)
       await this.#applyLastUsedAgent(payload?.agent, payload?.source)
     })
     this.#ctx.on('session/event', (session, event) => {
@@ -517,6 +930,7 @@ export class NativeSessionDriver {
 
   async dispose() {
     this.#stopped = true
+    this.#restoreGuardedModels()
     this.#metadataAbort.abort(new Error(UNLOAD_REASON))
     this.#background.dispose()
     for (const { agent } of this.#active.values()) agent.cancel({ kind: 'hook', reason: UNLOAD_REASON }, { keepInbox: true })
@@ -715,10 +1129,9 @@ export class NativeSessionDriver {
     if (selection.thinkingOptionId) await peer.request('codexhost/thread/thinking/select', { threadId, thinkingOptionId: selection.thinkingOptionId })
   }
 
-  async #thread(peer, agent, harnessId, turn, signal, selection) {
+  async #thread(peer, agent, harnessId, turn, signal, selection, { pendingHandoff, onResumeFallback } = {}) {
     let state = nativeThreadState(agent.session)
     const inheritedFork = this.#isInheritedThreadState(agent, state)
-    if (state !== undefined && state.harnessId !== harnessId) throw new HostConnectionError('HOST_OWNER_CONFLICT', 'The saved session belongs to a different Agent')
     const startParams = () => {
       const permissions = harnessId === 'codex' ? codexPermissionParameters(selection.permissionModeId, agent.session.header.cwd) : undefined
       return { cwd: agent.session.header.cwd,
@@ -726,6 +1139,52 @@ export class NativeSessionDriver {
           ? { model: selection.modelId, approvalPolicy: permissions.approvalPolicy, sandbox: permissions.sandbox, ...(this.#collaboration ? { dynamicTools: [COLLABORATION_SCHEMA] } : {}) }
           : { model: encodeNativeHarnessRoute(harnessId, selection) }) }
     }
+    if (pendingHandoff && !inheritedFork) {
+      const reusedHandoffThread = state?.phase === 'ready'
+        && state.harnessId === harnessId
+        && state.handoffId === pendingHandoff.handoffId
+        && typeof state.threadId === 'string' && state.threadId !== ''
+      if (reusedHandoffThread) {
+        await waitForNativeIdle(peer, state.threadId, signal, this.turnTimeoutMs)
+        await peer.request('thread/resume', { threadId: state.threadId })
+        if (harnessId !== 'codex' && JSON.stringify(state.appliedConfiguration) !== JSON.stringify(selection)) {
+          await this.#applyExternalSelection(peer, state.threadId, selection)
+          state = { ...state, appliedConfiguration: selection }
+          await this.#save(agent.session, state)
+        } else if (harnessId === 'codex' && JSON.stringify(state.appliedConfiguration) !== JSON.stringify(selection)) {
+          state = { ...state, appliedConfiguration: selection }
+          await this.#save(agent.session, state)
+        }
+        return state
+      }
+      const intent = {
+        phase: 'creating', harnessId, operationId: randomUUID(),
+        handoffId: pendingHandoff.handoffId,
+        handoffFromAgent: pendingHandoff.fromAgent,
+      }
+      let dispatched = false, result
+      try {
+        await this.#save(agent.session, intent)
+        signal.throwIfAborted()
+        const params = startParams()
+        dispatched = true
+        result = await peer.request('thread/start', params)
+      } catch (error) {
+        if (!dispatched) await this.#save(agent.session, { ...intent, notDispatched: true })
+        throw error
+      }
+      const threadId = result.thread?.id
+      if (typeof threadId !== 'string' || threadId === '') throw new HostConnectionError('HOST_INVALID_THREAD', 'DSH Host did not return a native Thread identity')
+      state = {
+        phase: 'ready', harnessId, threadId, appliedConfiguration: selection,
+        handoffId: pendingHandoff.handoffId,
+        handoffFromAgent: pendingHandoff.fromAgent,
+        ...(this.#collaboration ? { collaborationVersion: 1 } : {}),
+      }
+      await this.#save(agent.session, state)
+      return state
+    }
+    if (state !== undefined && state.harnessId !== harnessId) throw new HostConnectionError('HOST_OWNER_CONFLICT', 'The saved session belongs to a different Agent')
     if (inheritedFork) {
       const { parentThreadId, lastHostTurnId, appliedConfiguration } = this.#inheritedForkSource(agent, harnessId)
       const intent = {
@@ -812,8 +1271,52 @@ export class NativeSessionDriver {
       state = { phase: 'ready', harnessId, threadId, appliedConfiguration: selection, ...(this.#collaboration ? { collaborationVersion: 1 } : {}) }
       await this.#save(agent.session, state)
     } else {
-      await waitForNativeIdle(peer, state.threadId, signal, this.turnTimeoutMs)
-      await peer.request('thread/resume', { threadId: state.threadId })
+      try {
+        await waitForNativeIdle(peer, state.threadId, signal, this.turnTimeoutMs)
+        await peer.request('thread/resume', { threadId: state.threadId })
+      } catch (resumeError) {
+        if (!isMissingNativeThreadError(resumeError) || !onResumeFallback) throw resumeError
+        this.#ctx.logger?.warn(`DSH Host native thread ${state.threadId} could not be resumed (${resumeError.message}); starting fresh ${harnessId} thread with recomposed context`)
+        const fallbackHandoff = {
+          version: 1,
+          handoffId: randomUUID(),
+          phase: 'pending',
+          reason: 'resume-fallback',
+          fromAgent: harnessId,
+          toAgent: harnessId,
+          fromThreadId: state.threadId,
+          switchSeq: Math.max(0, (agent.session.snapshotEvents?.()?.at?.(-1)?.seq ?? 0)),
+          switchedAt: Date.now(),
+        }
+        const intent = {
+          phase: 'creating', harnessId, operationId: randomUUID(),
+          handoffId: fallbackHandoff.handoffId,
+          handoffFromAgent: harnessId,
+        }
+        let dispatched = false, result
+        try {
+          this.#helpers.appendPluginRecord(agent.session, HANDOFF_RECORD, fallbackHandoff)
+          await this.#save(agent.session, intent)
+          signal.throwIfAborted()
+          const params = startParams()
+          dispatched = true
+          result = await peer.request('thread/start', params)
+        } catch (error) {
+          if (!dispatched) await this.#save(agent.session, { ...intent, notDispatched: true })
+          throw error
+        }
+        const threadId = result.thread?.id
+        if (typeof threadId !== 'string' || threadId === '') throw new HostConnectionError('HOST_INVALID_THREAD', 'DSH Host did not return a native Thread identity')
+        state = {
+          phase: 'ready', harnessId, threadId, appliedConfiguration: selection,
+          handoffId: fallbackHandoff.handoffId,
+          handoffFromAgent: harnessId,
+          ...(this.#collaboration ? { collaborationVersion: 1 } : {}),
+        }
+        await this.#save(agent.session, state)
+        onResumeFallback(fallbackHandoff)
+        return state
+      }
       if (harnessId !== 'codex' && JSON.stringify(state.appliedConfiguration) !== JSON.stringify(selection)) {
         await this.#applyExternalSelection(peer, state.threadId, selection)
         state = { ...state, appliedConfiguration: selection }
@@ -834,7 +1337,7 @@ export class NativeSessionDriver {
     if (payload.messages.length === 0) throw new HostConnectionError('HOST_EMPTY_INPUT', 'DSH Host requires admitted input; automatic guidance alone must not start a request')
     const done = Promise.withResolvers(), entry = { agent: payload.agent, done: done.promise }
     this.#active.set(payload.agent.id, entry)
-    this.#liveStatus.start(payload.agent.id, { harnessId: this.owner(payload.agent), phase: 'preparing', label: '正在准备会话…' })
+    this.#liveStatus.start(payload.agent.id, { harnessId: this.owner(payload.agent), phase: 'preparing', label: '正在准备会话' })
     try {
       if (this.#collaboration) entry.lease = await this.#collaboration.open({ ...payload, onWaitingChange: waiting => entry.onCollaborationWait?.(waiting) })
       return await this.#run(payload)
@@ -874,42 +1377,81 @@ export class NativeSessionDriver {
     }
   }
 
-  async #run({ agent, messages, turn, step, signal }) {
-    signal.throwIfAborted()
-    const harnessId = this.owner(agent)
-    const nativeCommand = nativeCommandInput(messages)
-    if (nativeCommand && !NATIVE_COMMAND_ENGINES.includes(harnessId)) throw new HostConnectionError('HOST_COMMAND_UNSUPPORTED', `当前引擎未适配 /${nativeCommand.name}；未发送普通提示词`)
-    if (nativeCommand) messages = [nativeCommand.message]
-    else messages = await prepareExternalReferences(this.#ctx, this.#helpers, agent, messages, signal)
-    const entry = this.#active.get(agent.id), lease = entry.lease
+  async #buildTurnInput(agent, harnessId, lease, rawMessages, signal) {
+    let messages = await prepareExternalReferences(this.#ctx, this.#helpers, agent, rawMessages, signal)
     const targets = selectedDelegationTargets(messages)
     // General rules are discovered through the tool; only this input's explicit targets are appended.
     if (lease && targets.length) messages = [...messages, this.#helpers.createUserMessage({ content: [{ type: 'text', text: nativeDelegationInstruction(targets) }], source: { kind: 'dsh-host-collaboration', form: 'instructions' } })]
     const texts = [], images = []
     for (const message of messages) {
+      const sanitizeClaudeRef = harnessId === 'claude-code' && message.source?.kind === 'session-reference'
       for (const block of message.content) {
-        if (block.type === 'text') { if (block.text !== '') texts.push(lease ? block.text.replace(/\[@([^\]\n]+)\]\(<?subagent:\/\/codexhost\.[a-z0-9-]+>?\)/gu, '@$1') : block.text); continue }
+        if (block.type === 'text') {
+          if (block.text !== '') {
+            let text = lease ? block.text.replace(/\[@([^\]\n]+)\]\(<?subagent:\/\/codexhost\.[a-z0-9-]+>?\)/gu, '@$1') : block.text
+            if (sanitizeClaudeRef) text = sanitizeClaudeSessionReferenceText(text)
+            texts.push(text)
+          }
+          continue
+        }
         if (block.type === 'image') { images.push(await resolveWorkspaceImage(this.#ctx.get('attachments'), agent.session.header.cwd, block, signal)); continue }
         throw new HostConnectionError('HOST_ATTACHMENT_PENDING', 'Only saved workspace images can be sent to Codex or Claude; this input was not sent')
       }
     }
     const input = images.length ? nativeImageInput(harnessId, images, texts) : texts.map(text => ({ type: 'text', text }))
+    return { messages, targets, texts, images, input }
+  }
+
+  async #run({ agent, messages, turn, step, signal }) {
+    signal.throwIfAborted()
+    const harnessId = this.owner(agent)
+    const nativeCommand = nativeCommandInput(messages)
+    if (nativeCommand && !NATIVE_COMMAND_ENGINES.includes(harnessId)) throw new HostConnectionError('HOST_COMMAND_UNSUPPORTED', `当前引擎未适配 /${nativeCommand.name}；未发送普通提示词`)
+    const entry = this.#active.get(agent.id), lease = entry.lease
+    let targets = [], texts = [], images = [], input = []
+    if (nativeCommand) {
+      messages = [nativeCommand.message]
+      texts = messages.flatMap(message => message.content.filter(block => block.type === 'text' && block.text !== '').map(block => block.text))
+      input = texts.map(text => ({ type: 'text', text }))
+    } else {
+      ({ messages, targets, texts, images, input } = await this.#buildTurnInput(agent, harnessId, lease, messages, signal))
+    }
     if (input.length === 0) throw new HostConnectionError('HOST_EMPTY_INPUT', 'DSH Host requires a message; the retry command is not connected yet')
     const { texts: earlyTitleTexts, key: earlyTitleKey, continueOnly: isContinueOnly } = !nativeCommand
       ? extractUserMessageTexts(messages)
       : { texts: [], key: '', continueOnly: false }
-    if (earlyTitleTexts.length > 0 && !(harnessId === 'claude-code' && this.#titlePolicy.nativeClaude?.enabled)) {
-      const earlySeq = Math.max(0, agent.session.snapshotEvents?.()?.at?.(-1)?.seq ?? 0)
-      const existingState = nativeThreadState(agent.session)
-      this.#scheduleExternalTitle(this.#peer ?? null, agent, existingState ? { ...existingState, harnessId } : { harnessId }, {
-        extraMessages: earlyTitleTexts.map(text => ({ seq: earlySeq, text })),
-        triggerKey: earlyTitleKey,
+    const engineName = engineDisplayLabel(harnessId)
+    let activeHandoff = latestPendingHandoff(agent.session, harnessId)
+    const handoffBeforeSeq = (agent.session.snapshotEvents?.()?.at?.(-1)?.seq ?? -1) + 1
+    const buildHandoffPayload = async handoff => {
+      const statusLabel = handoff.fromAgent === harnessId
+        ? handoff.reason === 'resume-fallback'
+          ? `原会话不可恢复，正在重组上下文重建 ${engineName} 会话`
+          : `正在重组上下文并重建 ${engineName} 会话`
+        : `正在重组上下文并切换到 ${engineName}`
+      this.#liveStatus.update(agent.id, { phase: 'handoff', label: statusLabel })
+      const workspaceStatus = await this.#readWorkspaceStatus(agent.session.header?.cwd)
+      signal.throwIfAborted()
+      return composeAgentHandoff(agent.session, {
+        fromAgent: handoff.fromAgent,
+        toAgent: harnessId,
+        reason: handoff.reason ?? 'agent-switch',
+        cwd: agent.session.header?.cwd,
+        tokenBudget: this.#handoffTokenCap,
+        workspaceStatus,
+        beforeSeq: handoffBeforeSeq,
+        includeHistoryToolHint: Boolean(this.#collaboration),
       })
     }
-    const engineName = engineDisplayLabel(harnessId)
-    this.#liveStatus.update(agent.id, { phase: 'connecting', label: '连接 DSH Host 运行时…' })
+    let handoffPayload
+    if (activeHandoff && !nativeCommand) {
+      handoffPayload = await buildHandoffPayload(activeHandoff)
+      const turnTexts = handoffPayload?.text ? [handoffPayload.text, ...texts] : texts
+      input = images.length ? nativeImageInput(harnessId, images, turnTexts) : turnTexts.map(text => ({ type: 'text', text }))
+    }
+    this.#liveStatus.update(agent.id, { phase: 'connecting', label: '连接 DSH Host 运行时' })
     const peer = await this.#connection()
-    this.#liveStatus.update(agent.id, { phase: 'catalog', label: '读取模型与权限配置…' })
+    this.#liveStatus.update(agent.id, { phase: 'catalog', label: '读取模型与权限配置' })
     const catalog = await this.catalog(agent)
     if (catalog.status !== 'ready') throw new HostConnectionError('HOST_CATALOG_UNAVAILABLE', catalog.error)
     const selectedModel = catalog.models.find(model => model.id === catalog.selection.modelId)
@@ -917,20 +1459,38 @@ export class NativeSessionDriver {
     if (lease) lease.source = { kind: 'model', provider: hostProvider(harnessId), model: selectedModel.resolvedLabel ?? catalog.selection.modelId }
     const previousMapping = nativeThreadState(agent.session)
     const inheritedFork = this.#isInheritedThreadState(agent, previousMapping)
-    const newThread = previousMapping === undefined || inheritedFork || (previousMapping.phase === 'creating' && previousMapping.notDispatched === true)
+    let newThread = previousMapping === undefined || inheritedFork || Boolean(activeHandoff) || (previousMapping.phase === 'creating' && previousMapping.notDispatched === true)
     if (agent.session.header.origin === 'subagent' && !catalog.permissionModes.some(mode => mode.id === catalog.selection.permissionModeId)) throw new HostConnectionError('HOST_PERMISSION_INVALID', 'The required child permission mode is unavailable; execution was stopped')
-    this.#liveStatus.update(agent.id, { phase: 'thread', label: inheritedFork ? `正在分叉 ${engineName} 会话…` : newThread ? `正在创建 ${engineName} 会话…` : `正在恢复 ${engineName} 会话…` })
-    const state = await this.#thread(peer, agent, harnessId, turn, signal, catalog.selection)
+    this.#liveStatus.update(agent.id, { phase: 'thread', label: activeHandoff ? `正在切换并创建 ${engineName} 会话` : inheritedFork ? `正在分叉 ${engineName} 会话` : newThread ? `正在创建 ${engineName} 会话` : `正在恢复 ${engineName} 会话` })
+    let resumeFallbackHandoff
+    const state = await this.#thread(peer, agent, harnessId, turn, signal, catalog.selection, {
+      pendingHandoff: activeHandoff,
+      onResumeFallback: fallback => { resumeFallbackHandoff = fallback },
+    })
+    if (resumeFallbackHandoff) {
+      activeHandoff = resumeFallbackHandoff
+      newThread = true
+      if (!nativeCommand) {
+        handoffPayload = await buildHandoffPayload(resumeFallbackHandoff)
+        const turnTexts = handoffPayload?.text ? [handoffPayload.text, ...texts] : texts
+        input = images.length ? nativeImageInput(harnessId, images, turnTexts) : turnTexts.map(text => ({ type: 'text', text }))
+      }
+    }
     entry.threadId = state.threadId
     let commandDescriptor
-    if (nativeCommand) {
+    const codexGoalCommand = harnessId === 'codex' && nativeCommand?.name === 'goal' ? parseCodexGoalCommand(nativeCommand.text) : undefined
+    const codexCompactCommand = harnessId === 'codex' && nativeCommand?.name === 'compact'
+    if (codexCompactCommand && nativeCommand.text) {
+      throw new HostConnectionError('HOST_COMMAND_INPUT', 'Codex 原生 /compact 不接受额外参数，请直接发送 /compact')
+    }
+    if (nativeCommand && harnessId !== 'codex') {
       const commands = await peer.request('codexhost/thread/commands/inspect', { threadId: state.threadId })
       commandDescriptor = nativeCommandDescriptor(commands, nativeCommand.name)
       if (nativeCommand.text && commandDescriptor.argumentMode !== 'text') throw new HostConnectionError('HOST_COMMAND_INPUT', '此原生命令不接受参数，未发送任务')
     }
     if (lease && harnessId === 'codex' && state.collaborationVersion !== 1 && (targets.length || lease.schemas.some(tool => tool.name.startsWith('team_task_')))) throw new HostConnectionError('HOST_COLLABORATION_UPGRADE', 'This Codex Thread predates unified collaboration tools. Start a new conversation for subagents/Teams; its history will not be replayed or replaced.')
     const fallbackUsageBefore = !newThread ? this.#lastBillingUsage(agent.session, state.threadId) : undefined
-    this.#liveStatus.update(agent.id, { phase: 'observe', label: '同步会话上下文快照…' })
+    this.#liveStatus.update(agent.id, { phase: 'observe', label: '同步会话上下文快照' })
     const observedBefore = await this.#observe(peer, agent, state, catalog.selection.modelId)
     // A newly created Thread has no submitted requests, even when its initial
     // native snapshot contains context/price metadata but omits token counters.
@@ -1002,15 +1562,112 @@ export class NativeSessionDriver {
         clearTurnTimer()
         this.#liveStatus.update(agent.id, {
           phase: interactionWaiting ? 'waiting-approval' : 'waiting-subagent',
-          label: interactionWaiting ? '等待你的确认…' : '等待子智能体返回…',
+          label: interactionWaiting ? '等待你的确认' : '等待子智能体返回',
           paused: true,
         })
       } else {
         startTurnTimer()
-        this.#liveStatus.update(agent.id, { phase: 'thinking', label: '已继续，等待模型响应…', paused: false })
+        this.#liveStatus.update(agent.id, { phase: 'thinking', label: '已继续，等待模型响应', paused: false })
+        entry.requestSteer?.()
       }
     }
     entry.onCollaborationWait = waiting => { collaborationWaiting = waiting; syncTurnTimer() }
+    let steerInFlight = null
+    let steerPending = false
+    const skippedSteerIds = new Set()
+    const findNextStepIndex = target => {
+      const list = agent.inbox?.nextStep
+      if (!Array.isArray(list)) return -1
+      return list.findIndex(item => (target.id !== undefined ? item?.id === target.id : item === target))
+    }
+    const runSteerLoop = async () => {
+      while (steerPending && !this.#stopped && !remoteCompleted && !signal.aborted && hostTurnId !== undefined && !collaborationWaiting && !interactionWaiting) {
+        steerPending = false
+        const list = agent.inbox?.nextStep
+        if (!Array.isArray(list) || list.length === 0 || typeof agent.inbox?.splice !== 'function') break
+        const msg = list.find(item => item?.source?.kind === 'user')
+        if (!msg) break
+        if (msg.id !== undefined && skippedSteerIds.has(msg.id)) break
+        if (nativeCommandInput([msg])) {
+          if (msg.id !== undefined) skippedSteerIds.add(msg.id)
+          break
+        }
+        let prepared
+        try {
+          prepared = await this.#buildTurnInput(agent, harnessId, lease, [msg], signal)
+        } catch (error) {
+          this.#ctx.logger?.warn(`DSH Host turn/steer input deferred to next turn: ${error?.code ?? error?.message ?? String(error)}`)
+          if (msg.id !== undefined) skippedSteerIds.add(msg.id)
+          break
+        }
+        if (prepared.input.length === 0) {
+          if (msg.id !== undefined) skippedSteerIds.add(msg.id)
+          break
+        }
+        if (this.#stopped || remoteCompleted || signal.aborted || collaborationWaiting || interactionWaiting) break
+        if (findNextStepIndex(msg) < 0) continue
+        if (harnessId !== 'codex') {
+          let inspected
+          try {
+            inspected = await peer.request('codexhost/thread/steering/inspect', {
+              threadId: state.threadId,
+              text: prepared.texts.join('\n'),
+            }, { timeoutMs: 5_000 })
+          } catch (error) {
+            this.#ctx.logger?.warn(`DSH Host ${harnessId} steering inspect deferred: ${error?.code ?? error?.message ?? String(error)}`)
+            break
+          }
+          if (inspected?.delivery !== 'activeTurn') break
+          if (this.#stopped || remoteCompleted || signal.aborted || collaborationWaiting || interactionWaiting) break
+          if (findNextStepIndex(msg) < 0) continue
+        }
+        const steerParams = harnessId !== 'codex'
+          ? {
+            threadId: state.threadId,
+            expectedTurnId: hostTurnId,
+            input: prepared.input,
+            codexhostSteerDelivery: 'activeTurn',
+            ...(typeof msg.id === 'string' && msg.id ? { clientUserMessageId: msg.id } : {}),
+          }
+          : {
+            threadId: state.threadId,
+            expectedTurnId: hostTurnId,
+            input: prepared.input,
+          }
+        try {
+          await peer.request('turn/steer', steerParams, { timeoutMs: 15_000 })
+        } catch (error) {
+          this.#ctx.logger?.warn(`DSH Host turn/steer deferred to next turn: ${error?.code ?? error?.message ?? String(error)}`)
+          break
+        }
+        const removeIdx = findNextStepIndex(msg)
+        if (removeIdx >= 0) agent.inbox.splice('next-step', removeIdx, 1, [])
+        projector.checkpoint()
+        for (const appended of prepared.messages) {
+          agent.session.append('user/message', appended, { surfaceOp: 'append' })
+        }
+        await Promise.resolve(this.#ctx.sessionPersistence?.flush?.()).catch(() => undefined)
+        if (!remoteCompleted && !signal.aborted) {
+          this.#liveStatus.update(agent.id, { phase: 'thinking', label: '已插入新指令，继续执行' })
+        }
+        if (Array.isArray(agent.inbox?.nextStep) && agent.inbox.nextStep.some(item => item?.source?.kind === 'user')) {
+          steerPending = true
+        }
+      }
+    }
+    const requestSteer = () => {
+      if (!NATIVE_STEER_ENGINES.has(harnessId) || this.#stopped || remoteCompleted || signal.aborted || hostTurnId === undefined) return
+      steerPending = true
+      if (steerInFlight !== null) return
+      const run = runSteerLoop().finally(() => {
+        if (steerInFlight === run) steerInFlight = null
+        if (steerPending && !this.#stopped && !remoteCompleted && !signal.aborted && hostTurnId !== undefined && !collaborationWaiting && !interactionWaiting) {
+          requestSteer()
+        }
+      })
+      steerInFlight = run
+    }
+    entry.requestSteer = NATIVE_STEER_ENGINES.has(harnessId) ? requestSteer : undefined
     const buffered = []
     const interactions = new NativeInteractionBridge({ ctx: this.#ctx, agent, peer, helpers: this.#helpers,
       threadId: state.threadId, turnId: () => hostTurnId, turn, signal,
@@ -1131,6 +1788,16 @@ export class NativeSessionDriver {
       const params = message.params ?? {}
       const eventTurnId = params.turnId ?? params.turn?.id
       if (params.threadId !== state.threadId || (hostTurnId !== undefined && eventTurnId !== undefined && eventTurnId !== hostTurnId)) return
+      if (codexCompactCommand && hostTurnId === undefined && (message.method === 'turn/started' || message.method === 'turn/completed') && typeof eventTurnId === 'string' && eventTurnId) {
+        hostTurnId = eventTurnId
+        entry.hostTurnId = hostTurnId
+        if (!manualCompactionId) {
+          manualCompactionId = `manual:${hostTurnId}`
+          recordCompaction(manualCompactionId, { mode: 'manual', phase: 'started', beforeTokens: compactionBeforeTokens, contextWindowTokens: compactionBeforeWindow })
+        }
+        const pendingBuffered = buffered.splice(0)
+        for (const item of pendingBuffered) accept(item)
+      }
       if (hostTurnId === undefined) { buffered.push(message); return }
       if (remoteCompleted) return
       try {
@@ -1246,11 +1913,17 @@ export class NativeSessionDriver {
         if (pendingCompactionAfter.size > 0 && ['item/started', 'item/completed', 'codexhost/item/started', 'codexhost/item/completed'].includes(message.method) && params.item?.type !== 'contextCompaction') {
           refreshPendingCompactionAfter()
         }
+        if (harnessId === 'claude-code' && (message.method === 'item/started' || message.method === 'codexhost/item/started')
+          && params.item?.type && !['userMessage', 'agentMessage', 'reasoning', 'contextCompaction'].includes(params.item.type)
+          && Array.isArray(agent.inbox?.nextStep) && agent.inbox.nextStep.some(item => item?.source?.kind === 'user')) {
+          requestSteer()
+        }
         if (message.method === 'item/completed' && !['userMessage', 'agentMessage', 'reasoning', 'contextCompaction'].includes(params.item?.type)) {
           this.#helpers.appendPluginRecord(agent.session, hostRecord('item'), { threadId: state.threadId, turnId: hostTurnId, item: compactToolItemMeta(params.item) })
         }
         if (message.method === 'turn/completed') {
           if (remoteCompleted) return
+          entry.requestSteer = undefined
           const currentUsage = resolveLiveUsage()
           for (const item of compactions.values()) {
             if (item.phase !== 'started') continue
@@ -1287,6 +1960,29 @@ export class NativeSessionDriver {
     startTurnTimer()
     signal.addEventListener('abort', interruptRemote)
     try {
+      if (codexGoalCommand) {
+        signal.throwIfAborted()
+        requestStartedAt = performance.now()
+        this.#liveStatus.update(agent.id, { phase: 'dispatching', label: '正在更新 Codex 原生 Goal' })
+        let goalResult
+        if (codexGoalCommand.action === 'get') {
+          goalResult = await peer.request('thread/goal/get', { threadId: state.threadId }, { timeoutMs: 15_000 })
+        } else if (codexGoalCommand.action === 'clear') {
+          goalResult = await peer.request('thread/goal/clear', { threadId: state.threadId, origin: 'user' }, { timeoutMs: 15_000 })
+        } else if (codexGoalCommand.action === 'pause') {
+          goalResult = await peer.request('thread/goal/set', { threadId: state.threadId, status: 'paused', origin: 'user' }, { timeoutMs: 15_000 })
+        } else if (codexGoalCommand.action === 'resume') {
+          goalResult = await peer.request('thread/goal/set', { threadId: state.threadId, status: 'active', origin: 'user' }, { timeoutMs: 15_000 })
+        } else {
+          goalResult = await peer.request('thread/goal/set', { threadId: state.threadId, objective: codexGoalCommand.objective, status: 'active', origin: 'user' }, { timeoutMs: 15_000 })
+        }
+        const replyText = formatCodexGoalReply(codexGoalCommand.action, goalResult)
+        projector.accept({ method: 'item/completed', params: { item: { id: `codex-goal:${turn}`, type: 'agentMessage', text: replyText } } })
+        remoteCompleted = true
+        requestCompletedAt = performance.now()
+        remoteStatus = 'completed'
+        await this.#save(agent.session, { ...state, phase: 'ready' })
+      } else {
       await this.#save(agent.session, { ...state, phase: 'submitted', localTurn: turn })
       signal.throwIfAborted()
       const permissions = harnessId === 'codex' ? codexPermissionParameters(catalog.selection.permissionModeId, agent.session.header.cwd) : undefined
@@ -1297,7 +1993,7 @@ export class NativeSessionDriver {
       startDispatched = true
       entry.submitting = true
       requestStartedAt = performance.now()
-      this.#liveStatus.update(agent.id, { phase: 'dispatching', label: `正在启动 ${engineName} 并派发指令…` })
+      this.#liveStatus.update(agent.id, { phase: 'dispatching', label: `正在启动 ${engineName} 并派发指令` })
       if (harnessId === 'antigravity') {
         entry.agyLogWatcher = createAntigravityStartupLogWatcher({
           onActivity: () => this.#liveStatus.touch(agent.id),
@@ -1313,32 +2009,51 @@ export class NativeSessionDriver {
         })
         entry.agyLogWatcher.start()
       }
-      const started = commandDescriptor
-        ? await peer.request('codexhost/thread/command/execute', { threadId: state.threadId, commandId: commandDescriptor.id, ...(nativeCommand.text ? { arguments: { text: nativeCommand.text } } : {}) })
-        : await peer.request('turn/start', params)
-      hostTurnId = commandDescriptor ? started.turnId : started.turn?.id
-      entry.hostTurnId = hostTurnId
+      const started = codexCompactCommand
+        ? await peer.request('thread/compact/start', { threadId: state.threadId })
+        : commandDescriptor
+          ? await peer.request('codexhost/thread/command/execute', { threadId: state.threadId, commandId: commandDescriptor.id, ...(nativeCommand.text ? { arguments: { text: nativeCommand.text } } : {}) })
+          : await peer.request('turn/start', params)
+      if (!codexCompactCommand) {
+        hostTurnId = commandDescriptor ? started.turnId : started.turn?.id
+        entry.hostTurnId = hostTurnId
+      }
       entry.submitting = false
-      if (typeof hostTurnId !== 'string') throw new HostConnectionError('HOST_INVALID_TURN', 'DSH Host did not return a native Turn identity')
+      if (!codexCompactCommand && typeof hostTurnId !== 'string') throw new HostConnectionError('HOST_INVALID_TURN', 'DSH Host did not return a native Turn identity')
       const afterStart = this.#liveStatus.snapshot(agent.id)
       if (afterStart.active && afterStart.phase === 'dispatching') {
-        this.#liveStatus.update(agent.id, { phase: 'starting', label: `${engineName} 已启动，等待首响应…` })
+        this.#liveStatus.update(agent.id, { phase: 'starting', label: `${engineName} 已启动，等待首响应` })
       }
-      await this.#save(agent.session, { ...state, phase: 'submitted', localTurn: turn, hostTurnId })
-      if (nativeCommand?.name === 'compact' && !manualCompactionId) {
+      if (typeof hostTurnId === 'string') {
+        if (activeHandoff && handoffPayload) {
+          const { seq: _seq, ...pendingData } = activeHandoff
+          this.#helpers.appendPluginRecord(agent.session, HANDOFF_RECORD, {
+            ...pendingData,
+            phase: 'delivered',
+            toThreadId: state.threadId,
+            localTurn: turn,
+            deliveredAt: Date.now(),
+            stats: handoffPayload.stats,
+          })
+        }
+        await this.#save(agent.session, { ...state, phase: 'submitted', localTurn: turn, hostTurnId })
+      }
+      if (nativeCommand?.name === 'compact' && !manualCompactionId && typeof hostTurnId === 'string') {
         manualCompactionId = `manual:${hostTurnId}`
         recordCompaction(manualCompactionId, { mode: 'manual', phase: 'started', beforeTokens: compactionBeforeTokens, contextWindowTokens: compactionBeforeWindow })
       }
       for (const message of buffered.splice(0)) accept(message)
       if (signal.aborted) interruptRemote()
+      else if (NATIVE_STEER_ENGINES.has(harnessId) && Array.isArray(agent.inbox?.nextStep) && agent.inbox.nextStep.some(item => item?.source?.kind === 'user')) requestSteer()
       const result = await Promise.race([completed.promise, peer.closed.then(error => { throw error })])
       await lease?.close()
-      await this.#save(agent.session, { ...state, phase: 'ready', lastHostTurnId: hostTurnId })
+      await this.#save(agent.session, { ...state, phase: 'ready', ...(hostTurnId ? { lastHostTurnId: hostTurnId } : {}) })
       signal.throwIfAborted()
       if (result?.status === 'failed') throw new HostConnectionError('HOST_TURN_FAILED', result.error?.message ?? 'The native Host Turn failed')
       if (result?.status === 'interrupted') {
         agent.cancel({ kind: 'hook', reason: 'Native Host Turn interrupted' }, { keepInbox: true })
         signal.throwIfAborted()
+      }
       }
     } catch (error) {
       interactions.cancel()
@@ -1359,6 +2074,7 @@ export class NativeSessionDriver {
       if (remoteCompleted || !startDispatched || startRejected) await this.#save(agent.session, { ...state, phase: 'ready', ...(hostTurnId ? { lastHostTurnId: hostTurnId } : {}) })
       throw error
     } finally {
+      entry.requestSteer = undefined
       entry.onCollaborationWait = undefined
       clearCompactionPoll()
       clearTurnTimer()
@@ -1367,6 +2083,14 @@ export class NativeSessionDriver {
       unsubscribe()
       await interactions.close()
       await lease?.close()
+      if (steerInFlight !== null) {
+        let steerWaitTimer
+        await Promise.race([
+          steerInFlight.catch(() => undefined),
+          new Promise(resolve => { steerWaitTimer = setTimeout(resolve, 2_000) }),
+        ])
+        clearTimeout(steerWaitTimer)
+      }
       const liveUsage = resolveLiveUsage()
       projector.usage(turnUsage(usageBefore, liveUsage))
       projector.settle({ interrupted: signal.aborted || remoteStatus === 'interrupted' })
@@ -1485,6 +2209,14 @@ export class NativeSessionDriver {
   }
 }
 
+const CLAUDE_REF_AT_FILE_RE = /(?<=^|[^A-Za-z0-9._%+-]|\\[nrt"])@(?=(?:\\?"(?:[^"\\]|\\.)+\\?")|(?:(?:\.\.?[\\/]|\/|[A-Za-z]:[\\/])[^\s"'<>()[\]{},;]+)|(?:[^\s"'<>()[\]{},;@/\\]+[\\/][^\s"'<>()[\]{},;@/\\]+[\\/][^\s"'<>()[\]{},;@]+)|(?:[^\s"'<>()[\]{},;@/\\]+(?:[\\/][^\s"'<>()[\]{},;@/\\]+)*\.[A-Za-z0-9]{1,12}(?:#L\d+(?:-\d+)?|:\d+(?:-\d+)?)?(?=$|[\s"'<>()[\]{},;，。；：、！？（）【】]|\\[nrt"\\])))/gu
+
+/** Strip leading `@` before file-like paths in read-only session-reference recall text for Claude Code so CLI `@file` pre-attachment is not accidentally triggered. */
+export function sanitizeClaudeSessionReferenceText(text) {
+  if (typeof text !== 'string' || !text.includes('@')) return text
+  return text.replace(CLAUDE_REF_AT_FILE_RE, '')
+}
+
 /** Resolve native DSH mentions before handing messages to an external engine. */
 export async function prepareExternalReferences(ctx, helpers, agent, messages, signal) {
   const prepared = []
@@ -1500,7 +2232,7 @@ export async function prepareExternalReferences(ctx, helpers, agent, messages, s
       return { ...block, text: parsed.text }
     })
     if (!references.length) { prepared.push(message); continue }
-    const route = agent.model.current()
+    const route = resolveAgentModelSelection(ctx, agent)
     const resolved = await ctx.get('sessionReferenceResolver').prepare(agent, content, references, { provider: route.provider, model: route.model }, signal)
     if (!resolved.additionalContext) throw new HostConnectionError('HOST_SESSION_REFERENCE_UNAVAILABLE', 'DSH session reference snapshot is missing; the message was not sent')
     prepared.push({ ...message, content: resolved.content }, resolved.additionalContext)
